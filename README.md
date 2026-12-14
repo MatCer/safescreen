@@ -31,6 +31,14 @@ path of the selected monitor through the Windows display configuration API
 - the *desktop image region* places that desktop at the top of the signal, and
   the strip below it stays black.
 
+Windows only accepts that desktop size when the monitor's mode list contains
+it. When it does not (the usual case), SafeScreen falls back to a scaled variant:
+the desktop keeps its full resolution and Windows scales it into the area above
+the strip. Everything is visible, but the picture is squeezed vertically by the
+strip's share of the height (about 10 % for 110 px on 1080) and is less sharp.
+Adding a custom resolution of that size (for example 1920 × 970 in AMD Software
+or CRU) and running the trial again may give the sharp variant.
+
 Whether the graphics driver accepts this is checked every time, in three steps:
 the path must report virtual-mode support, `SDC_VALIDATE` must accept the
 configuration, and after applying it the result is read back and compared. If

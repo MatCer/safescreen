@@ -12,7 +12,7 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Zmenší obraz nad poškodený spodný pás monitora.")]
 [assembly: AssemblyCompany("AWAKE")]
 [assembly: AssemblyProduct("AWAKE SafeScreen")]
-[assembly: AssemblyVersion("2.0.1.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
 
 namespace Awake.SafeScreen
 {
@@ -618,18 +618,19 @@ namespace Awake.SafeScreen
             {
                 shrinkApplied = true;
                 HideBar();
-                UpdateTray(name + ": obraz zmenšený, pás " + settings.Bottom + " px");
+                UpdateTray(ShrunkStatus(name, DisplayConfig.IsScaled(state, index)));
                 return;
             }
 
             if (settings.Confirmed && shrinkFailure == null)
             {
-                shrinkFailure = DisplayConfig.Apply(settings.Monitor, settings.Bottom);
+                bool scaled;
+                shrinkFailure = DisplayConfig.Apply(settings.Monitor, settings.Bottom, out scaled);
                 if (shrinkFailure == null)
                 {
                     shrinkApplied = true;
                     HideBar();
-                    UpdateTray(name + ": obraz zmenšený, pás " + settings.Bottom + " px");
+                    UpdateTray(ShrunkStatus(name, scaled));
                     return;
                 }
 
@@ -652,6 +653,12 @@ namespace Awake.SafeScreen
                     ? ": nepodporované – obraz nezmenený"
                     : ": zmenšenie nepotvrdené skúškou"));
             }
+        }
+
+        private string ShrunkStatus(string name, bool scaled)
+        {
+            return name + (scaled ? ": obraz zmenšený škálovaním, pás " : ": obraz zmenšený, pás ") +
+                settings.Bottom + " px";
         }
 
         private void UpdateTray(string status)
@@ -942,7 +949,8 @@ namespace Awake.SafeScreen
             selected.Monitor = choice.Monitor;
             selected.Bottom = (int)stripInput.Value;
 
-            string failure = DisplayConfig.Apply(selected.Monitor, selected.Bottom);
+            bool scaled;
+            string failure = DisplayConfig.Apply(selected.Monitor, selected.Bottom, out scaled);
             if (failure != null)
             {
                 DialogResult fallback = MessageBox.Show(
@@ -966,7 +974,7 @@ namespace Awake.SafeScreen
             }
 
             bool keep;
-            using (TrialForm trial = new TrialForm(choice.Bounds))
+            using (TrialForm trial = new TrialForm(choice.Bounds, choice.Signal.Height - selected.Bottom, scaled))
             {
                 keep = trial.ShowDialog(this) == DialogResult.OK;
             }
@@ -990,7 +998,7 @@ namespace Awake.SafeScreen
         private readonly Label countdown;
         private int remaining = SafeScreenSettings.TrialSeconds;
 
-        internal TrialForm(Rectangle monitor)
+        internal TrialForm(Rectangle monitor, int visibleHeight, bool scaled)
         {
             Text = "SafeScreen – skúška";
             Font = SystemFonts.MessageBoxFont;
@@ -1019,6 +1027,19 @@ namespace Awake.SafeScreen
                 "Je celá plocha vrátane panela úloh viditeľná nad poškodeným pásom " +
                 "a hore nič nechýba?";
             layout.Controls.Add(question);
+
+            if (scaled)
+            {
+                Label note = new Label();
+                note.AutoSize = true;
+                note.MaximumSize = new Size(460, 0);
+                note.Margin = new Padding(3, 3, 3, 10);
+                note.Text =
+                    "Obraz je zmenšený škálovaním, preto je zvislo mierne stlačený a menej ostrý. " +
+                    "Ostrý obraz bude až vtedy, keď monitor ponúkne rozlíšenie " +
+                    monitor.Width + " × " + visibleHeight + " (vlastné rozlíšenie v AMD Software).";
+                layout.Controls.Add(note);
+            }
 
             countdown = new Label();
             countdown.AutoSize = true;
@@ -1293,14 +1314,13 @@ namespace Awake.SafeScreen
             return null;
         }
 
-        // Mierky cesty, s ktorými sa zmenšenie skúša, v tomto poradí: ponechaná, CUSTOM,
-        // CENTERED, STRETCHED, ASPECTRATIOCENTEREDMAX, IDENTITY, PREFERRED. Ovládače sa líšia
-        // v tom, ktorú pri ploche menšej než signál prijmú.
-        private static readonly uint[] Scalings = new uint[] { 0, 5, 2, 3, 4, 1, 128 };
-
         // Vráti null pri úspechu, inak dôvod po slovensky. Pri neúspechu zostáva obraz nezmenený.
-        internal static string Apply(MonitorIdentity monitor, int strip)
+        // Najprv skúsi ostrý variant (plocha o pás nižšia, 1:1). Ten Windows prijme len vtedy,
+        // keď je také rozlíšenie v zozname režimov monitora. Inak použije škálovaný variant:
+        // plocha v plnom rozlíšení zmenšená nad pás (scaled = true).
+        internal static string Apply(MonitorIdentity monitor, int strip, out bool scaled)
         {
+            scaled = false;
             try
             {
                 DisplayState state = Query();
@@ -1323,58 +1343,53 @@ namespace Awake.SafeScreen
                         Describe(state, each));
                 }
 
-                // Najprv sa všetky varianty len overia (SDC_VALIDATE obraz nemení).
-                List<PathInfo[]> acceptedPaths = new List<PathInfo[]>();
-                List<ModeInfo[]> acceptedModes = new List<ModeInfo[]>();
-                int firstCode = 0;
+                int lastCode = 0;
+                bool accepted = false;
                 int variant;
-                for (variant = 0; variant < Scalings.Length; variant++)
+                for (variant = 0; variant < 2; variant++)
                 {
+                    scaled = variant == 1;
                     PathInfo[] paths = (PathInfo[])state.Paths.Clone();
                     ModeInfo[] modes = (ModeInfo[])state.Modes.Clone();
-                    string failure = Shrink(ref paths, ref modes, index, strip, Scalings[variant]);
+                    string failure = Shrink(ref paths, ref modes, index, strip, scaled);
                     if (failure != null)
                     {
                         SafeScreenLog.Write("Zmenšenie zamietnuté: " + failure);
                         return failure;
                     }
 
-                    int code = Validate(paths, modes, "plocha hore, mierka " + Scalings[variant]);
-                    if (code == 0)
+                    // SDC_VALIDATE obraz nemení.
+                    const uint flags = SetUseSuppliedDisplayConfig | SetVirtualModeAware;
+                    string label = scaled ? "škálovaný variant" : "ostrý variant";
+                    lastCode = SetDisplayConfig(
+                        (uint)paths.Length,
+                        paths,
+                        (uint)modes.Length,
+                        modes,
+                        flags | SetValidate);
+                    SafeScreenLog.Write("SDC_VALIDATE [" + label + "]: kód " + lastCode + ".");
+                    if (lastCode != 0)
                     {
-                        acceptedPaths.Add(paths);
-                        acceptedModes.Add(modes);
+                        continue;
                     }
-                    else if (variant == 0)
-                    {
-                        firstCode = code;
-                    }
-                }
 
-                if (acceptedPaths.Count == 0)
-                {
-                    LogDiagnostics(state, index, strip);
-                    return "Windows a ovládač grafiky nepodporujú asymetrické zmenšenie výstupu " +
-                        "na tomto monitore (overenie zlyhalo, kód " + firstCode + "). " +
-                        "Podrobnosti sú v SafeScreen.log.";
-                }
-
-                for (variant = 0; variant < acceptedPaths.Count; variant++)
-                {
-                    int code = SetDisplayConfig(
-                        (uint)acceptedPaths[variant].Length,
-                        acceptedPaths[variant],
-                        (uint)acceptedModes[variant].Length,
-                        acceptedModes[variant],
-                        SetUseSuppliedDisplayConfig | SetVirtualModeAware | SetApply);
+                    accepted = true;
+                    lastCode = SetDisplayConfig(
+                        (uint)paths.Length,
+                        paths,
+                        (uint)modes.Length,
+                        modes,
+                        flags | SetApply);
                     DisplayState after = Query();
                     int afterIndex = after == null
                         ? -1
                         : MonitorIdentity.FindMatch(monitor, after.Monitors);
                     SafeScreenLog.Write(
-                        "Po zmene (kód " + code + "): " +
+                        "Po zmene [" + label + "] (kód " + lastCode + "): " +
                         (afterIndex < 0 ? "monitor sa nenašiel" : Describe(after, afterIndex)));
-                    if (code == 0 && afterIndex >= 0 && IsShrunk(after, afterIndex, strip))
+                    if (lastCode == 0 && afterIndex >= 0 &&
+                        IsShrunk(after, afterIndex, strip) &&
+                        IsScaled(after, afterIndex) == scaled)
                     {
                         return null;
                     }
@@ -1382,62 +1397,17 @@ namespace Awake.SafeScreen
                     Restore();
                 }
 
-                return "Ovládač grafiky režim prijal, ale obraz neumiestnil nad pás podľa požiadavky. " +
-                    "Podrobnosti sú v SafeScreen.log.";
+                return accepted
+                    ? "Ovládač grafiky režim prijal, ale obraz neumiestnil nad pás podľa požiadavky. " +
+                        "Podrobnosti sú v SafeScreen.log."
+                    : "Windows a ovládač grafiky nepodporujú asymetrické zmenšenie výstupu " +
+                        "na tomto monitore (overenie zlyhalo, kód " + lastCode + "). " +
+                        "Podrobnosti sú v SafeScreen.log.";
             }
             catch (Exception exception)
             {
                 SafeScreenLog.Write("Zmenšenie zlyhalo: " + exception);
                 return "Zmenšenie zlyhalo: " + exception.Message;
-            }
-        }
-
-        private static int Validate(PathInfo[] paths, ModeInfo[] modes, string label)
-        {
-            int code = SetDisplayConfig(
-                (uint)paths.Length,
-                paths,
-                (uint)modes.Length,
-                modes,
-                SetUseSuppliedDisplayConfig | SetVirtualModeAware | SetValidate);
-            SafeScreenLog.Write("SDC_VALIDATE [" + label + "]: kód " + code + ".");
-            return code;
-        }
-
-        // Len overenia do logu, keď nič neprešlo: ukážu, čo presne ovládač odmieta
-        // (samotné rozlíšenie plochy, umiestnenie nahor, alebo už nezmenenú konfiguráciu).
-        private static void LogDiagnostics(DisplayState state, int index, int strip)
-        {
-            Validate(state.Paths, state.Modes, "diagnostika: nezmenená konfigurácia");
-
-            int target = TargetIndex(state.Paths[index], state.Modes);
-            int height = (int)state.Modes[target].targetActiveHeight;
-            uint[] scalings = new uint[] { 0, 5, 2, 3 };
-            int variant;
-            for (variant = 0; variant < scalings.Length; variant++)
-            {
-                // Menšia plocha v strede signálu: je povolené samotné rozlíšenie plochy?
-                PathInfo[] paths = (PathInfo[])state.Paths.Clone();
-                ModeInfo[] modes = (ModeInfo[])state.Modes.Clone();
-                Shrink(ref paths, ref modes, index, strip, scalings[variant]);
-                int desktop = DesktopIndex(paths[index], modes);
-                modes[desktop].imageRegion.Top = strip / 2;
-                modes[desktop].imageRegion.Bottom = strip / 2 + height - strip;
-                Validate(paths, modes, "diagnostika: menšia plocha v strede, mierka " + scalings[variant]);
-
-                // Menšia plocha roztiahnutá na celý signál.
-                modes[desktop].imageRegion.Top = 0;
-                modes[desktop].imageRegion.Bottom = height;
-                Validate(paths, modes, "diagnostika: menšia plocha roztiahnutá, mierka " + scalings[variant]);
-
-                // Plocha v plnom rozlíšení stlačená nad pás.
-                paths = (PathInfo[])state.Paths.Clone();
-                modes = (ModeInfo[])state.Modes.Clone();
-                Shrink(ref paths, ref modes, index, strip, scalings[variant]);
-                desktop = DesktopIndex(paths[index], modes);
-                modes[SourceIndex(paths[index], modes)].sourceHeight = (uint)height;
-                modes[desktop].imageClip.Bottom = height;
-                Validate(paths, modes, "diagnostika: plná plocha stlačená nad pás, mierka " + scalings[variant]);
             }
         }
 
@@ -1458,13 +1428,14 @@ namespace Awake.SafeScreen
 
         // Upraví polia tak, aby cesta index mala plochu nižšiu o strip a zarovnanú nahor.
         // Ostatné cesty a režimy sa nemenia. Vráti null, alebo dôvod, prečo to nejde.
-        // scaling 0 ponechá mierku cesty tak, ako ju vrátil Windows.
+        // scaled = false: plocha má výšku o pás menšiu a zobrazí sa 1:1 (ostrý obraz).
+        // scaled = true: plocha ostáva v plnom rozlíšení a Windows ju zmenší nad pás.
         internal static string Shrink(
             ref PathInfo[] paths,
             ref ModeInfo[] modes,
             int index,
             int strip,
-            uint scaling)
+            bool scaled)
         {
             PathInfo path = paths[index];
             if ((path.flags & PathSupportVirtualMode) == 0)
@@ -1519,16 +1490,11 @@ namespace Awake.SafeScreen
             }
 
             modes[source].sourceWidth = (uint)width;
-            modes[source].sourceHeight = (uint)visible;
+            modes[source].sourceHeight = (uint)(scaled ? height : visible);
             modes[desktop].pathSourceWidth = width;
             modes[desktop].pathSourceHeight = height;
             modes[desktop].imageRegion = MakeRect(width, visible);
-            modes[desktop].imageClip = MakeRect(width, visible);
-            if (scaling != 0)
-            {
-                paths[index].targetInfo.scaling = scaling;
-            }
-
+            modes[desktop].imageClip = MakeRect(width, scaled ? height : visible);
             return null;
         }
 
@@ -1546,10 +1512,19 @@ namespace Awake.SafeScreen
             int height = (int)state.Modes[target].targetActiveHeight;
             return
                 state.Modes[source].sourceWidth == width &&
-                state.Modes[source].sourceHeight == height - strip &&
+                (state.Modes[source].sourceHeight == height - strip ||
+                    state.Modes[source].sourceHeight == height) &&
                 desktop.pathSourceWidth == width &&
                 desktop.pathSourceHeight == height &&
                 desktop.imageRegion.Bottom == height - strip;
+        }
+
+        // Plocha je vyššia než oblasť, do ktorej sa kreslí: Windows ju zmenšuje škálovaním.
+        internal static bool IsScaled(DisplayState state, int index)
+        {
+            int desktop = DesktopIndex(state.Paths[index], state.Modes);
+            return desktop >= 0 &&
+                Bounds(state, index).Height > state.Modes[desktop].imageRegion.Bottom;
         }
 
         // Plocha je zarovnaná nahor a nesiaha po spodok signálu. Windows sám takto
@@ -2117,10 +2092,10 @@ namespace Awake.SafeScreen
                     "obdĺžnik AOC" + label);
 
                 Check(
-                    DisplayConfig.Shrink(ref state.Paths, ref state.Modes, 1, 110, 0) == null,
+                    DisplayConfig.Shrink(ref state.Paths, ref state.Modes, 1, 110, false) == null,
                     "zmenšenie prijaté" + label);
                 Check(state.Modes.Length == 6, "počet režimov" + label);
-                Check(state.Paths[1].targetInfo.scaling == 1, "mierka 0 ponechá pôvodnú" + label);
+                Check(!DisplayConfig.IsScaled(state, 1), "ostrý variant nie je škálovaný" + label);
                 Check(DisplayConfig.IsShrunk(state, 1, 110), "po zmene je zmenšené o 110" + label);
                 Check(!DisplayConfig.IsShrunk(state, 1, 120), "iná výška pásu sa nezhoduje" + label);
                 Check(
@@ -2147,9 +2122,25 @@ namespace Awake.SafeScreen
                     "Dell nedotknutý" + label);
             }
 
+            // Škálovaný variant: plocha ostáva 1920x1080, kreslí sa do 1920x970 hore.
+            DisplayState scaledState = CreateState(true);
+            Check(
+                DisplayConfig.Shrink(ref scaledState.Paths, ref scaledState.Modes, 1, 110, true) == null,
+                "škálovaný variant prijatý");
+            Check(
+                DisplayConfig.Bounds(scaledState, 1) == new Rectangle(2560, 0, 1920, 1080) &&
+                scaledState.Modes[5].imageRegion.Top == 0 &&
+                scaledState.Modes[5].imageRegion.Bottom == 970 &&
+                scaledState.Modes[5].imageClip.Bottom == 1080,
+                "škálovaný variant: plná plocha nad pásom");
+            Check(
+                DisplayConfig.IsShrunk(scaledState, 1, 110) && DisplayConfig.IsScaled(scaledState, 1) &&
+                !DisplayConfig.IsScaled(scaledState, 0) && !DisplayConfig.LooksShrunk(scaledState, 0),
+                "škálovaný variant rozpoznaný, Dell nedotknutý");
+
             DisplayState rejected = CreateState(true);
             Check(
-                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 700, 0) != null,
+                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 700, false) != null,
                 "príliš vysoký pás odmietnutý");
             Check(
                 DisplayConfig.Bounds(rejected, 1).Height == 1080,
@@ -2159,7 +2150,7 @@ namespace Awake.SafeScreen
             rejected.Paths[1].sourceInfo.modeInfoIdx = 3;
             rejected.Paths[1].targetInfo.modeInfoIdx = 4;
             Check(
-                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 110, 0) != null,
+                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 110, false) != null,
                 "výstup bez virtuálnych režimov odmietnutý");
             Check(
                 DisplayConfig.Bounds(rejected, 1).Height == 1080,
@@ -2168,13 +2159,13 @@ namespace Awake.SafeScreen
             DisplayState cloned = CreateState(true);
             cloned.Paths[1].sourceInfo.id = cloned.Paths[0].sourceInfo.id;
             Check(
-                DisplayConfig.Shrink(ref cloned.Paths, ref cloned.Modes, 1, 110, 0) != null,
+                DisplayConfig.Shrink(ref cloned.Paths, ref cloned.Modes, 1, 110, false) != null,
                 "duplikovaný monitor odmietnutý");
 
             DisplayState rotated = CreateState(true);
             rotated.Paths[1].targetInfo.rotation = 2;
             Check(
-                DisplayConfig.Shrink(ref rotated.Paths, ref rotated.Modes, 1, 110, 0) != null,
+                DisplayConfig.Shrink(ref rotated.Paths, ref rotated.Modes, 1, 110, false) != null,
                 "otočený monitor odmietnutý");
         }
     }

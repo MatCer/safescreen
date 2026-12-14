@@ -2,6 +2,12 @@
 
 All notable SafeScreen changes are documented here.
 
+## 2.1.0 — 2026-12-14
+
+- Falls back to scaling the full-resolution desktop into the area above the
+  strip when Windows rejects the reduced desktop size (error 31 on the RX 5700 XT
+  with an AOC 24G2).
+
 ## 2.0.0 — 2026-12-14
 
 - Shrinks the output of one selected monitor above a damaged bottom strip, so
