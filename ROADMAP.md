@@ -5,8 +5,7 @@ promises.
 
 ## Next candidates
 
-- Multi-monitor selection and per-display profiles.
-- Optional right-edge exclusion.
+- Strips on other edges and rotated monitors.
 - Signed installer and simpler in-app updates.
 - Import and export of named screen profiles.
 - Better diagnostics for unusual taskbar and scaling configurations.

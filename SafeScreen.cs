@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -9,23 +9,18 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AWAKE SafeScreen")]
-[assembly: AssemblyDescription("Keeps damaged screen edges outside the Windows work area.")]
+[assembly: AssemblyDescription("Zmenší obraz nad poškodený spodný pás monitora.")]
 [assembly: AssemblyCompany("AWAKE")]
 [assembly: AssemblyProduct("AWAKE SafeScreen")]
-[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 namespace Awake.SafeScreen
 {
     internal static class SafeScreenSettings
     {
-        internal const int DefaultLeftMargin = 80;
-        internal const int DefaultTopMargin = 40;
-        internal const int DefaultBottomMargin = 225;
-
-        internal const int PanelWidth = 1920;
-        internal const int PanelHeight = 1200;
-        internal const int ReducedWidth = 1680;
-        internal const int ReducedHeight = 1050;
+        internal const int DefaultBottomStrip = 110;
+        internal const int MinimumVisibleHeight = 480;
+        internal const int TrialSeconds = 15;
 
         internal const string RunValueName = "AWAKE SafeScreen";
         internal const string RegistryPath = @"Software\AWAKE\SafeScreen";
@@ -68,126 +63,83 @@ namespace Awake.SafeScreen
                 return appIcon;
             }
         }
-
-        internal static Bitmap LoadLogo()
-        {
-            try
-            {
-                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(
-                    "Awake.SafeScreen.SafeScreenLogo.png"))
-                {
-                    if (stream != null)
-                    {
-                        using (Bitmap source = new Bitmap(stream))
-                        {
-                            return new Bitmap(source);
-                        }
-                    }
-                }
-            }
-            catch (Exception)
-            {
-            }
-
-            return SafeScreenBrand.AppIcon.ToBitmap();
-        }
     }
 
-    internal static class SafeScreenTheme
+    // Identita monitora podľa EDID (výrobca, model, sériové číslo) a cesty zariadenia.
+    // Číslo \\.\DISPLAYn sa zámerne nikde neukladá.
+    internal sealed class MonitorIdentity
     {
-        internal static readonly Color Canvas = Color.FromArgb(8, 10, 13);
-        internal static readonly Color Panel = Color.FromArgb(20, 24, 29);
-        internal static readonly Color PanelRaised = Color.FromArgb(28, 34, 41);
-        internal static readonly Color Text = Color.FromArgb(246, 242, 233);
-        internal static readonly Color Muted = Color.FromArgb(164, 174, 184);
-        internal static readonly Color Cyan = Color.FromArgb(38, 205, 240);
-        internal static readonly Color CyanBright = Color.FromArgb(143, 235, 252);
-        internal static readonly Color CyanDeep = Color.FromArgb(16, 99, 120);
-        internal static readonly Color Scarlet = Color.FromArgb(210, 45, 68);
-        internal static readonly Color Burgundy = Color.FromArgb(92, 19, 34);
-        internal static readonly Color Border = Color.FromArgb(62, 72, 82);
+        internal string DevicePath = "";
+        internal string Name = "";
+        internal bool EdidValid;
+        internal int Manufacturer;
+        internal int Product;
+        internal long Serial;
 
-        internal static Font DisplayFont(float size, FontStyle style)
+        internal bool HasSamePath(MonitorIdentity other)
         {
-            return new Font("Segoe UI Variable Display", size, style);
+            return DevicePath.Length > 0 &&
+                string.Equals(DevicePath, other.DevicePath, StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static Font BodyFont(float size, FontStyle style)
+        // Vráti index uloženého monitora medzi pripojenými, alebo -1.
+        // Iný monitor na tom istom porte má iné EDID aj inú cestu, takže sa nikdy nezhoduje.
+        internal static int FindMatch(MonitorIdentity saved, IList<MonitorIdentity> connected)
         {
-            return new Font("Segoe UI", size, style);
-        }
-    }
-
-    internal sealed class RoundedPanel : Panel
-    {
-        internal int CornerRadius { get; set; }
-
-        internal RoundedPanel()
-        {
-            CornerRadius = 20;
-            DoubleBuffered = true;
-        }
-
-        protected override void OnResize(EventArgs eventArgs)
-        {
-            base.OnResize(eventArgs);
-            if (Width < 2 || Height < 2)
+            if (saved == null)
             {
-                return;
+                return -1;
             }
 
-            int radius = Math.Max(4, Math.Min(CornerRadius, Math.Min(Width, Height) / 2));
-            using (GraphicsPath path = new GraphicsPath())
+            int found = -1;
+            int count = 0;
+            int index;
+            for (index = 0; index < connected.Count; index++)
             {
-                int diameter = radius * 2;
-                path.AddArc(0, 0, diameter, diameter, 180, 90);
-                path.AddArc(Width - diameter - 1, 0, diameter, diameter, 270, 90);
-                path.AddArc(Width - diameter - 1, Height - diameter - 1, diameter, diameter, 0, 90);
-                path.AddArc(0, Height - diameter - 1, diameter, diameter, 90, 90);
-                path.CloseFigure();
-                Region oldRegion = Region;
-                Region = new Region(path);
-                if (oldRegion != null)
+                MonitorIdentity candidate = connected[index];
+                bool same = saved.EdidValid
+                    ? candidate.EdidValid &&
+                        candidate.Manufacturer == saved.Manufacturer &&
+                        candidate.Product == saved.Product &&
+                        (saved.Serial == 0 || candidate.Serial == 0 || candidate.Serial == saved.Serial)
+                    : candidate.HasSamePath(saved);
+                if (!same)
                 {
-                    oldRegion.Dispose();
+                    continue;
                 }
+
+                if (candidate.HasSamePath(saved))
+                {
+                    return index;
+                }
+
+                found = index;
+                count++;
             }
+
+            // Dva rovnaké monitory bez sériového čísla a ani jeden na pôvodnom porte: radšej nič.
+            return count == 1 ? found : -1;
         }
     }
 
     internal sealed class GuardSettings
     {
-        internal GuardSettings(bool enabled, int left, int top, int bottom)
-        {
-            Enabled = enabled;
-            Left = left;
-            Top = top;
-            Bottom = bottom;
-        }
-
-        internal bool Enabled { get; set; }
-        internal int Left { get; set; }
-        internal int Top { get; set; }
-        internal int Bottom { get; set; }
+        internal bool Enabled = true;
+        internal int Bottom = SafeScreenSettings.DefaultBottomStrip;
+        // Zmenšenie sa automaticky použije len vtedy, keď ho používateľ potvrdil v skúške.
+        internal bool Confirmed;
+        // Náhradný režim: ak zmenšenie výstupu nejde, rezervovať pás aspoň pre okná (AppBar).
+        internal bool WindowsOnly;
+        internal MonitorIdentity Monitor;
 
         internal GuardSettings Clone()
         {
-            return new GuardSettings(Enabled, Left, Top, Bottom);
-        }
-
-        internal bool HasSameMargins(GuardSettings other)
-        {
-            return other != null && Left == other.Left && Top == other.Top && Bottom == other.Bottom;
+            return (GuardSettings)MemberwiseClone();
         }
 
         internal static GuardSettings Load()
         {
-            GuardSettings defaults = new GuardSettings(
-                true,
-                SafeScreenSettings.DefaultLeftMargin,
-                SafeScreenSettings.DefaultTopMargin,
-                SafeScreenSettings.DefaultBottomMargin);
-
+            GuardSettings settings = new GuardSettings();
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
@@ -196,21 +148,36 @@ namespace Awake.SafeScreen
                 {
                     if (key == null)
                     {
-                        return defaults;
+                        return settings;
                     }
 
-                    return new GuardSettings(
-                        ReadInteger(key, "Enabled", defaults.Enabled ? 1 : 0) != 0,
-                        ReadInteger(key, "Left", defaults.Left),
-                        ReadInteger(key, "Top", defaults.Top),
-                        ReadInteger(key, "Bottom", defaults.Bottom));
+                    settings.Enabled = ReadInteger(key, "Enabled", 1) != 0;
+                    settings.Bottom = Math.Max(1, ReadInteger(key, "Bottom", settings.Bottom));
+                    settings.Confirmed = ReadInteger(key, "Confirmed", 0) != 0;
+                    settings.WindowsOnly = ReadInteger(key, "WindowsOnly", 0) != 0;
+
+                    string path = key.GetValue("MonitorPath") as string;
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        MonitorIdentity monitor = new MonitorIdentity();
+                        monitor.DevicePath = path;
+                        monitor.Name = key.GetValue("MonitorName") as string ?? "";
+                        monitor.EdidValid = ReadInteger(key, "MonitorEdidValid", 0) != 0;
+                        monitor.Manufacturer = ReadInteger(key, "MonitorManufacturer", 0);
+                        monitor.Product = ReadInteger(key, "MonitorProduct", 0);
+                        long serial;
+                        long.TryParse(key.GetValue("MonitorSerial") as string, out serial);
+                        monitor.Serial = serial;
+                        settings.Monitor = monitor;
+                    }
                 }
             }
             catch (Exception exception)
             {
-                SafeScreenLog.Write("Settings load failed; defaults used: " + exception.Message);
-                return defaults;
+                SafeScreenLog.Write("Nastavenia sa nepodarilo načítať, použité predvolené: " + exception.Message);
             }
+
+            return settings;
         }
 
         internal void Save()
@@ -220,28 +187,23 @@ namespace Awake.SafeScreen
             {
                 if (key == null)
                 {
-                    throw new InvalidOperationException("Could not open the SafeScreen settings key.");
+                    throw new InvalidOperationException("Nepodarilo sa otvoriť kľúč nastavení SafeScreen.");
                 }
 
                 key.SetValue("Enabled", Enabled ? 1 : 0, RegistryValueKind.DWord);
-                key.SetValue("Left", Left, RegistryValueKind.DWord);
-                key.SetValue("Top", Top, RegistryValueKind.DWord);
                 key.SetValue("Bottom", Bottom, RegistryValueKind.DWord);
+                key.SetValue("Confirmed", Confirmed ? 1 : 0, RegistryValueKind.DWord);
+                key.SetValue("WindowsOnly", WindowsOnly ? 1 : 0, RegistryValueKind.DWord);
+                if (Monitor != null)
+                {
+                    key.SetValue("MonitorPath", Monitor.DevicePath, RegistryValueKind.String);
+                    key.SetValue("MonitorName", Monitor.Name, RegistryValueKind.String);
+                    key.SetValue("MonitorEdidValid", Monitor.EdidValid ? 1 : 0, RegistryValueKind.DWord);
+                    key.SetValue("MonitorManufacturer", Monitor.Manufacturer, RegistryValueKind.DWord);
+                    key.SetValue("MonitorProduct", Monitor.Product, RegistryValueKind.DWord);
+                    key.SetValue("MonitorSerial", Monitor.Serial.ToString(), RegistryValueKind.String);
+                }
             }
-        }
-
-        internal static GuardSettings Normalize(GuardSettings source)
-        {
-            Rectangle monitor = Screen.PrimaryScreen.Bounds;
-            int minimumWidth = Math.Min(640, monitor.Width);
-            int minimumHeight = Math.Min(480, monitor.Height);
-            int left = Clamp(source.Left, 0, Math.Max(0, monitor.Width - minimumWidth));
-            int top = Clamp(source.Top, 0, Math.Max(0, monitor.Height - minimumHeight));
-            int bottom = Clamp(
-                source.Bottom,
-                0,
-                Math.Max(0, monitor.Height - minimumHeight - top));
-            return new GuardSettings(source.Enabled, left, top, bottom);
         }
 
         private static int ReadInteger(RegistryKey key, string name, int fallback)
@@ -256,31 +218,6 @@ namespace Awake.SafeScreen
                 return fallback;
             }
         }
-
-        private static int Clamp(int value, int minimum, int maximum)
-        {
-            return Math.Max(minimum, Math.Min(maximum, value));
-        }
-    }
-
-    internal sealed class GuardProfile
-    {
-        internal GuardProfile(string name, int left, int top, int bottom)
-        {
-            Name = name;
-            Settings = new GuardSettings(true, left, top, bottom);
-        }
-
-        internal string Name { get; private set; }
-        internal GuardSettings Settings { get; private set; }
-
-        internal static readonly GuardProfile[] All = new GuardProfile[]
-        {
-            new GuardProfile("Мой экран — 80 / 40 / 225", 80, 40, 225),
-            new GuardProfile("Только низ — 0 / 0 / 225", 0, 0, 225),
-            new GuardProfile("Лёгкий — 40 / 20 / 150", 40, 20, 150),
-            new GuardProfile("Строгий — 120 / 60 / 275", 120, 60, 275)
-        };
     }
 
     internal static class Program
@@ -290,6 +227,11 @@ namespace Awake.SafeScreen
         {
             try
             {
+                if (HasArgument(args, "--selftest"))
+                {
+                    return SelfTest.Run();
+                }
+
                 if (HasArgument(args, "--install"))
                 {
                     InstallAutostart();
@@ -299,42 +241,22 @@ namespace Awake.SafeScreen
                 if (HasArgument(args, "--uninstall"))
                 {
                     RemoveAutostart();
-                    SignalRunningInstance();
+                    SignalEvent(SafeScreenSettings.StopEventName);
                     return 0;
                 }
 
                 if (HasArgument(args, "--stop"))
                 {
-                    return SignalRunningInstance() ? 0 : 1;
+                    return SignalEvent(SafeScreenSettings.StopEventName) ? 0 : 1;
                 }
 
                 bool showSettingsAtStart = HasArgument(args, "--show-settings");
-                bool configurationChanged = false;
-                GuardSettings requestedSettings = GuardSettings.Load();
-
-                if (HasArgument(args, "--enable"))
+                bool enable = HasArgument(args, "--enable");
+                if (enable || HasArgument(args, "--disable"))
                 {
-                    requestedSettings.Enabled = true;
-                    configurationChanged = true;
-                }
-                else if (HasArgument(args, "--disable"))
-                {
-                    requestedSettings.Enabled = false;
-                    configurationChanged = true;
-                }
-
-                GuardSettings commandSettings;
-                if (TryReadSetCommand(args, requestedSettings.Enabled, out commandSettings))
-                {
-                    requestedSettings = commandSettings;
-                    requestedSettings.Enabled = true;
-                    configurationChanged = true;
-                }
-
-                requestedSettings = GuardSettings.Normalize(requestedSettings);
-                if (configurationChanged)
-                {
-                    requestedSettings.Save();
+                    GuardSettings changed = GuardSettings.Load();
+                    changed.Enabled = enable;
+                    changed.Save();
                     if (SignalEvent(SafeScreenSettings.ReloadEventName))
                     {
                         return 0;
@@ -356,11 +278,6 @@ namespace Awake.SafeScreen
                         return 0;
                     }
 
-                    if (requestedSettings.Enabled)
-                    {
-                        DisplayMode.TryPersistKnownPanelMode();
-                    }
-
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
 
@@ -377,22 +294,21 @@ namespace Awake.SafeScreen
                         EventResetMode.AutoReset,
                         SafeScreenSettings.ShowSettingsEventName))
                     {
-                        SafeScreenLog.Write("SafeScreen started.");
+                        SafeScreenLog.Write("SafeScreen spustený.");
                         Application.Run(new SafeScreenContext(
                             stopEvent,
                             reloadEvent,
                             showSettingsEvent,
-                            requestedSettings,
                             showSettingsAtStart));
                     }
                 }
 
-                SafeScreenLog.Write("SafeScreen stopped.");
+                SafeScreenLog.Write("SafeScreen ukončený.");
                 return 0;
             }
             catch (Exception exception)
             {
-                SafeScreenLog.Write("Fatal: " + exception);
+                SafeScreenLog.Write("Kritická chyba: " + exception);
                 return 2;
             }
         }
@@ -406,43 +322,6 @@ namespace Awake.SafeScreen
                 {
                     return true;
                 }
-            }
-
-            return false;
-        }
-
-        private static bool TryReadSetCommand(
-            string[] args,
-            bool enabled,
-            out GuardSettings settings)
-        {
-            settings = null;
-            int index;
-            for (index = 0; index < args.Length; index++)
-            {
-                if (!string.Equals(args[index], "--set", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (index + 3 >= args.Length)
-                {
-                    throw new ArgumentException("--set requires left, top and bottom pixel values.");
-                }
-
-                int left;
-                int top;
-                int bottom;
-                if (!int.TryParse(args[index + 1], out left) ||
-                    !int.TryParse(args[index + 2], out top) ||
-                    !int.TryParse(args[index + 3], out bottom) ||
-                    left < 0 || top < 0 || bottom < 0)
-                {
-                    throw new ArgumentException("SafeScreen margins must be non-negative integers.");
-                }
-
-                settings = new GuardSettings(enabled, left, top, bottom);
-                return true;
             }
 
             return false;
@@ -472,7 +351,7 @@ namespace Awake.SafeScreen
             {
                 if (key == null)
                 {
-                    throw new InvalidOperationException("Could not open the current-user Run registry key.");
+                    throw new InvalidOperationException("Nepodarilo sa otvoriť kľúč Run aktuálneho používateľa.");
                 }
 
                 key.SetValue(
@@ -481,7 +360,7 @@ namespace Awake.SafeScreen
                     RegistryValueKind.String);
             }
 
-            SafeScreenLog.Write("Autostart installed: " + executable);
+            SafeScreenLog.Write("Spúšťanie po prihlásení zapnuté: " + executable);
         }
 
         internal static void RemoveAutostart()
@@ -496,12 +375,7 @@ namespace Awake.SafeScreen
                 }
             }
 
-            SafeScreenLog.Write("Autostart removed.");
-        }
-
-        private static bool SignalRunningInstance()
-        {
-            return SignalEvent(SafeScreenSettings.StopEventName);
+            SafeScreenLog.Write("Spúšťanie po prihlásení vypnuté.");
         }
 
         private static bool SignalEvent(string eventName)
@@ -526,116 +400,107 @@ namespace Awake.SafeScreen
         private readonly EventWaitHandle stopEvent;
         private readonly EventWaitHandle reloadEvent;
         private readonly EventWaitHandle showSettingsEvent;
-        private readonly EdgeBar[] bars;
-        private readonly System.Windows.Forms.Timer layoutTimer;
+        private readonly EdgeBar bar;
+        private readonly System.Windows.Forms.Timer evaluateTimer;
         private readonly System.Windows.Forms.Timer watchdogTimer;
         private readonly NotifyIcon trayIcon;
         private readonly MenuItem enabledMenuItem;
-        private readonly MenuItem autostartMenuItem;
         private readonly MenuItem statusMenuItem;
-        private readonly MenuItem customMenuItem;
-        private readonly MenuItem[] profileMenuItems;
+        private readonly MenuItem windowsOnlyMenuItem;
+        private readonly MenuItem autostartMenuItem;
         private GuardSettings settings;
-        private bool layoutInProgress;
-        private bool reRegisterRequested;
+        private Rectangle barMonitor;
+        private bool barShown;
+        private bool barDirty;
+        private bool shrinkApplied;
+        private string shrinkFailure;
+        private bool busy;
         private bool closing;
 
         internal SafeScreenContext(
             EventWaitHandle stopEvent,
             EventWaitHandle reloadEvent,
             EventWaitHandle showSettingsEvent,
-            GuardSettings initialSettings,
             bool showSettingsAtStart)
         {
             this.stopEvent = stopEvent;
             this.reloadEvent = reloadEvent;
             this.showSettingsEvent = showSettingsEvent;
-            settings = GuardSettings.Normalize(initialSettings);
-            settings.Save();
+            settings = GuardSettings.Load();
 
             uint callbackMessage = NativeMethods.RegisterWindowMessage(
                 "AWAKE.SafeScreen.AppBar.Callback.v1");
             uint taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
             if (callbackMessage == 0 || taskbarCreatedMessage == 0)
             {
-                throw new InvalidOperationException("Could not register SafeScreen window messages.");
+                throw new InvalidOperationException("Nepodarilo sa zaregistrovať správy okien SafeScreen.");
             }
 
-            layoutTimer = new System.Windows.Forms.Timer();
-            layoutTimer.Interval = 120;
-            layoutTimer.Tick += OnLayoutTimer;
+            bar = new EdgeBar(callbackMessage, taskbarCreatedMessage, delegate { barDirty = true; });
+            IntPtr barHandle = bar.Handle; // okno musí existovať, aby sa dali udalosti preposielať na UI vlákno
+
+            // Po zmene displejov chvíľu počkáme, kým Windows dokončí vlastnú konfiguráciu.
+            evaluateTimer = new System.Windows.Forms.Timer();
+            evaluateTimer.Interval = 1500;
+            evaluateTimer.Tick += delegate { evaluateTimer.Stop(); Evaluate(false); };
 
             watchdogTimer = new System.Windows.Forms.Timer();
             watchdogTimer.Interval = 1000;
             watchdogTimer.Tick += OnWatchdogTimer;
 
-            bars = new EdgeBar[]
-            {
-                new EdgeBar(AppBarEdge.Top, settings.Top, callbackMessage,
-                    taskbarCreatedMessage, SchedulePosition, ScheduleReRegister),
-                new EdgeBar(AppBarEdge.Left, settings.Left, callbackMessage,
-                    taskbarCreatedMessage, SchedulePosition, ScheduleReRegister),
-                new EdgeBar(AppBarEdge.Bottom, settings.Bottom, callbackMessage,
-                    taskbarCreatedMessage, SchedulePosition, ScheduleReRegister)
-            };
-
             ContextMenu trayMenu = new ContextMenu();
-            enabledMenuItem = new MenuItem("Ограничения включены", OnToggleEnabled);
+            enabledMenuItem = new MenuItem("Zmenšenie obrazu zapnuté", OnToggleEnabled);
             statusMenuItem = new MenuItem();
             statusMenuItem.Enabled = false;
             trayMenu.MenuItems.Add(enabledMenuItem);
             trayMenu.MenuItems.Add(statusMenuItem);
             trayMenu.MenuItems.Add("-");
-
-            profileMenuItems = new MenuItem[GuardProfile.All.Length];
-            int index;
-            for (index = 0; index < GuardProfile.All.Length; index++)
-            {
-                int profileIndex = index;
-                MenuItem item = new MenuItem(
-                    GuardProfile.All[index].Name,
-                    delegate { SelectProfile(profileIndex); });
-                item.RadioCheck = true;
-                profileMenuItems[index] = item;
-            }
-
-            trayMenu.MenuItems.Add(new MenuItem("Профили", profileMenuItems));
-            customMenuItem = new MenuItem("Выбрать область на полном экране…", OnShowSettings);
-            customMenuItem.RadioCheck = true;
-            trayMenu.MenuItems.Add(customMenuItem);
-            trayMenu.MenuItems.Add(new MenuItem("Компактная настройка…", OnShowCompactSettings));
+            trayMenu.MenuItems.Add(new MenuItem(
+                "Nastaviť monitor a výšku pásu…",
+                delegate { ShowSetup(); }));
+            windowsOnlyMenuItem = new MenuItem(
+                "Náhradný režim: rezervovať pás len pre okná",
+                OnToggleWindowsOnly);
+            trayMenu.MenuItems.Add(windowsOnlyMenuItem);
             trayMenu.MenuItems.Add("-");
-            autostartMenuItem = new MenuItem("Запускать вместе с Windows", OnToggleAutostart);
+            autostartMenuItem = new MenuItem("Spúšťať po prihlásení do Windows", OnToggleAutostart);
             trayMenu.MenuItems.Add(autostartMenuItem);
             trayMenu.MenuItems.Add(new MenuItem(
-                "Восстановить область сейчас",
-                delegate { ReRegisterAndPosition(); }));
+                "Použiť znova teraz",
+                delegate { Evaluate(true); }));
             trayMenu.MenuItems.Add(new MenuItem(
-                "Выход до следующего входа",
-                delegate { Shutdown(); }));
+                "Ukončiť a obnoviť pôvodný obraz",
+                delegate { Shutdown(true); }));
 
             trayIcon = new NotifyIcon();
             trayIcon.Icon = SafeScreenBrand.AppIcon;
             trayIcon.ContextMenu = trayMenu;
-            trayIcon.DoubleClick += OnShowSettings;
+            trayIcon.DoubleClick += delegate { ShowSetup(); };
             trayIcon.Visible = true;
 
-            ApplySettings(settings, false);
+            Evaluate(false);
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             SystemEvents.SessionEnding += OnSessionEnding;
             watchdogTimer.Start();
 
-            if (showSettingsAtStart)
+            if (showSettingsAtStart || settings.Monitor == null)
             {
-                ShowSettingsDialog();
+                ShowSetup();
             }
         }
 
         private void OnToggleEnabled(object sender, EventArgs eventArgs)
         {
-            GuardSettings updated = settings.Clone();
-            updated.Enabled = !settings.Enabled;
-            ApplySettings(updated, true);
+            settings.Enabled = !settings.Enabled;
+            settings.Save();
+            Evaluate(true);
+        }
+
+        private void OnToggleWindowsOnly(object sender, EventArgs eventArgs)
+        {
+            settings.WindowsOnly = !settings.WindowsOnly;
+            settings.Save();
+            Evaluate(true);
         }
 
         private void OnToggleAutostart(object sender, EventArgs eventArgs)
@@ -649,145 +514,193 @@ namespace Awake.SafeScreen
                 Program.InstallAutostart();
             }
 
-            UpdateTrayMenu();
+            autostartMenuItem.Checked = Program.IsAutostartEnabled();
         }
 
-        private void SelectProfile(int profileIndex)
+        private void ShowSetup()
         {
-            GuardSettings updated = GuardProfile.All[profileIndex].Settings.Clone();
-            updated.Enabled = true;
-            ApplySettings(updated, true);
-        }
-
-        private void OnShowSettings(object sender, EventArgs eventArgs)
-        {
-            ShowSettingsDialog();
-        }
-
-        private void OnShowCompactSettings(object sender, EventArgs eventArgs)
-        {
-            ShowCompactSettingsDialog();
-        }
-
-        private void ShowSettingsDialog()
-        {
-            if (closing)
+            if (closing || busy)
             {
                 return;
             }
 
+            // Počas dialógu a skúšky sa nič neaplikuje automaticky a náhradný pás nezavadzia.
+            busy = true;
             try
             {
-                using (FullScreenPickerForm dialog = new FullScreenPickerForm(settings))
+                HideBar();
+                DisplayState state = DisplayConfig.Query();
+                if (state == null || state.Paths.Length == 0)
+                {
+                    MessageBox.Show(
+                        "Windows nevrátil zoznam aktívnych monitorov. Obraz zostal nezmenený.",
+                        "SafeScreen",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+
+                using (SetupForm dialog = new SetupForm(settings, state))
                 {
                     if (dialog.ShowDialog() == DialogResult.OK)
                     {
-                        ApplySettings(dialog.SelectedSettings, true);
+                        settings = dialog.SelectedSettings;
+                        settings.Save();
+                        shrinkFailure = null;
+                        if (!Program.IsAutostartEnabled())
+                        {
+                            Program.InstallAutostart();
+                        }
                     }
                 }
             }
             catch (Exception exception)
             {
-                SafeScreenLog.Write("Full-screen picker failed: " + exception);
-                ShowCompactSettingsDialog();
+                SafeScreenLog.Write("Nastavenie zlyhalo: " + exception);
             }
+            finally
+            {
+                busy = false;
+            }
+
+            Evaluate(false);
         }
 
-        private void ShowCompactSettingsDialog()
+        // Jediné miesto, ktoré rozhoduje, čo má byť práve použité. Volá sa po štarte,
+        // po zmene nastavení a po každej zmene displejov (pripojenie, odpojenie, výmena).
+        private void Evaluate(bool userRequested)
         {
-            if (closing)
+            if (closing || busy)
             {
                 return;
             }
 
-            using (SettingsForm dialog = new SettingsForm(settings))
+            if (userRequested)
             {
-                if (dialog.ShowDialog() == DialogResult.OK)
-                {
-                    ApplySettings(dialog.SelectedSettings, true);
-                }
-            }
-        }
-
-        private void ApplySettings(GuardSettings requested, bool save)
-        {
-            GuardSettings normalized = GuardSettings.Normalize(requested);
-            bool enabling = normalized.Enabled && (settings == null || !settings.Enabled);
-            settings = normalized;
-            if (save)
-            {
-                settings.Save();
+                shrinkFailure = null;
             }
 
-            if (settings.Enabled)
+            DisplayState state = DisplayConfig.Query();
+            int index = state == null ? -1 : MonitorIdentity.FindMatch(settings.Monitor, state.Monitors);
+            string name = settings.Monitor == null ? "" : settings.Monitor.Name;
+
+            if (index < 0)
             {
-                if (enabling)
+                // Nastavený monitor nie je pripojený: iných monitorov sa nedotýkame.
+                // Ak by na porte po výmene ostal náš zmenšený režim, vrátime ho.
+                HideBar();
+                if (shrinkApplied && state != null && DisplayConfig.AnyLooksShrunk(state))
                 {
-                    DisplayMode.TryPersistKnownPanelMode();
+                    DisplayConfig.Restore();
                 }
 
-                ReRegisterAndPosition();
-            }
-            else
-            {
-                DeactivateBars();
-            }
-
-            UpdateTrayMenu();
-            SafeScreenLog.Write(
-                "Settings applied: enabled=" + settings.Enabled +
-                ", left=" + settings.Left +
-                ", top=" + settings.Top +
-                ", bottom=" + settings.Bottom + ".");
-        }
-
-        private void UpdateTrayMenu()
-        {
-            enabledMenuItem.Checked = settings.Enabled;
-            autostartMenuItem.Checked = Program.IsAutostartEnabled();
-            enabledMenuItem.Text = settings.Enabled
-                ? "Ограничения включены"
-                : "Ограничения выключены";
-            statusMenuItem.Text = string.Format(
-                settings.Enabled ? "Активно: Л {0} · В {1} · Н {2} px" : "Сохранено: Л {0} · В {1} · Н {2} px",
-                settings.Left,
-                settings.Top,
-                settings.Bottom);
-
-            bool matchedProfile = false;
-            int index;
-            for (index = 0; index < GuardProfile.All.Length; index++)
-            {
-                bool matched = settings.HasSameMargins(GuardProfile.All[index].Settings);
-                profileMenuItems[index].Checked = matched;
-                matchedProfile = matchedProfile || matched;
+                shrinkApplied = false;
+                UpdateTray(settings.Monitor == null
+                    ? "Nenastavené – vyberte monitor"
+                    : name + ": nepripojený, nič sa nemení");
+                return;
             }
 
-            customMenuItem.Checked = !matchedProfile;
-            trayIcon.Text = string.Format(
-                "SafeScreen: {0}; Л{1} В{2} Н{3}",
-                settings.Enabled ? "Вкл" : "Выкл",
-                settings.Left,
-                settings.Top,
-                settings.Bottom);
-        }
-
-        private void OnLayoutTimer(object sender, EventArgs eventArgs)
-        {
-            layoutTimer.Stop();
             if (!settings.Enabled)
             {
+                HideBar();
+                if (DisplayConfig.LooksShrunk(state, index))
+                {
+                    DisplayConfig.Restore();
+                }
+
+                shrinkApplied = false;
+                UpdateTray(name + ": vypnuté");
                 return;
             }
 
-            if (reRegisterRequested)
+            if (DisplayConfig.IsShrunk(state, index, settings.Bottom))
             {
-                reRegisterRequested = false;
-                ReRegisterAndPosition();
+                shrinkApplied = true;
+                HideBar();
+                UpdateTray(name + ": obraz zmenšený, pás " + settings.Bottom + " px");
+                return;
+            }
+
+            if (settings.Confirmed && shrinkFailure == null)
+            {
+                shrinkFailure = DisplayConfig.Apply(settings.Monitor, settings.Bottom);
+                if (shrinkFailure == null)
+                {
+                    shrinkApplied = true;
+                    HideBar();
+                    UpdateTray(name + ": obraz zmenšený, pás " + settings.Bottom + " px");
+                    return;
+                }
+
+                trayIcon.ShowBalloonTip(
+                    15000,
+                    "SafeScreen – obraz zostal nezmenený",
+                    shrinkFailure,
+                    ToolTipIcon.Warning);
+            }
+
+            if (settings.WindowsOnly)
+            {
+                ShowBar(DisplayConfig.Bounds(state, index));
+                UpdateTray(name + ": len okná (AppBar), pás " + settings.Bottom + " px");
             }
             else
             {
-                PositionIfNeeded();
+                HideBar();
+                UpdateTray(name + (settings.Confirmed
+                    ? ": nepodporované – obraz nezmenený"
+                    : ": zmenšenie nepotvrdené skúškou"));
+            }
+        }
+
+        private void UpdateTray(string status)
+        {
+            enabledMenuItem.Checked = settings.Enabled;
+            enabledMenuItem.Text = settings.Enabled
+                ? "Zmenšenie obrazu zapnuté"
+                : "Zmenšenie obrazu vypnuté";
+            windowsOnlyMenuItem.Checked = settings.WindowsOnly;
+            autostartMenuItem.Checked = Program.IsAutostartEnabled();
+            statusMenuItem.Text = status;
+
+            // NotifyIcon.Text znesie najviac 63 znakov.
+            string tip = "SafeScreen – " + status;
+            trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            SafeScreenLog.Write("Stav: " + status);
+        }
+
+        private void ShowBar(Rectangle monitor)
+        {
+            if (monitor.IsEmpty)
+            {
+                HideBar();
+                return;
+            }
+
+            barMonitor = monitor;
+            bar.Thickness = settings.Bottom;
+            if (!barShown)
+            {
+                bar.Bounds = Rectangle.FromLTRB(
+                    monitor.Left,
+                    monitor.Bottom - settings.Bottom,
+                    monitor.Right,
+                    monitor.Bottom);
+                bar.Show();
+                barShown = true;
+            }
+
+            NativeMethods.PositionAppBar(bar, barMonitor);
+        }
+
+        private void HideBar()
+        {
+            if (barShown)
+            {
+                NativeMethods.UnregisterAppBar(bar);
+                bar.Hide();
+                barShown = false;
             }
         }
 
@@ -795,52 +708,55 @@ namespace Awake.SafeScreen
         {
             if (stopEvent.WaitOne(0))
             {
-                Shutdown();
+                Shutdown(true);
                 return;
             }
 
             if (reloadEvent.WaitOne(0))
             {
-                ApplySettings(GuardSettings.Load(), false);
+                settings = GuardSettings.Load();
+                Evaluate(true);
             }
 
             if (showSettingsEvent.WaitOne(0))
             {
-                ShowSettingsDialog();
+                ShowSetup();
             }
 
-            if (settings.Enabled && !NativeMethods.IsPrimaryWorkAreaSafe(settings))
+            if (barShown && (barDirty || !NativeMethods.IsWorkAreaSafe(barMonitor, settings.Bottom)))
             {
-                SafeScreenLog.Write("Watchdog detected an unsafe work area; repairing.");
-                ReRegisterAndPosition();
+                barDirty = false;
+                NativeMethods.PositionAppBar(bar, barMonitor);
             }
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs eventArgs)
         {
-            if (settings.Enabled)
+            QueueOnUiThread(delegate
             {
-                QueueOnUiThread(ScheduleReRegister);
-            }
+                evaluateTimer.Stop();
+                evaluateTimer.Start();
+            });
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs eventArgs)
         {
-            QueueOnUiThread(Shutdown);
+            // Zmenšenie sa neukladá do databázy Windows, pri odhlásení ho netreba vracať.
+            QueueOnUiThread(delegate { Shutdown(false); });
         }
 
         private void QueueOnUiThread(Action action)
         {
-            if (closing || bars.Length == 0 || bars[0].IsDisposed)
+            if (closing || bar.IsDisposed)
             {
                 return;
             }
 
             try
             {
-                if (bars[0].InvokeRequired)
+                if (bar.InvokeRequired)
                 {
-                    bars[0].BeginInvoke(action);
+                    bar.BeginInvoke(action);
                 }
                 else
                 {
@@ -849,157 +765,11 @@ namespace Awake.SafeScreen
             }
             catch (InvalidOperationException)
             {
-                // The UI thread is already shutting down.
+                // UI vlákno sa už ukončuje.
             }
         }
 
-        private void SchedulePosition()
-        {
-            if (closing || layoutInProgress || !settings.Enabled)
-            {
-                return;
-            }
-
-            layoutTimer.Stop();
-            layoutTimer.Start();
-        }
-
-        private void ScheduleReRegister()
-        {
-            if (closing || layoutInProgress || !settings.Enabled)
-            {
-                return;
-            }
-
-            reRegisterRequested = true;
-            layoutTimer.Stop();
-            layoutTimer.Start();
-        }
-
-        private void PositionIfNeeded()
-        {
-            if (settings.Enabled && !NativeMethods.IsPrimaryWorkAreaSafe(settings))
-            {
-                PositionAllBars();
-            }
-        }
-
-        private void ReRegisterAndPosition()
-        {
-            if (closing || layoutInProgress || !settings.Enabled)
-            {
-                return;
-            }
-
-            layoutInProgress = true;
-            layoutTimer.Stop();
-            try
-            {
-                ConfigureBarThicknesses();
-                int index;
-                for (index = bars.Length - 1; index >= 0; index--)
-                {
-                    bars[index].UnregisterAppBar();
-                }
-
-                for (index = 0; index < bars.Length; index++)
-                {
-                    if (bars[index].Thickness > 0)
-                    {
-                        bars[index].Show();
-                        bars[index].RegisterAppBar();
-                    }
-                    else
-                    {
-                        bars[index].Hide();
-                    }
-                }
-
-                PositionAllBarsCore();
-            }
-            finally
-            {
-                layoutInProgress = false;
-            }
-        }
-
-        private void PositionAllBars()
-        {
-            if (closing || layoutInProgress || !settings.Enabled)
-            {
-                return;
-            }
-
-            layoutInProgress = true;
-            layoutTimer.Stop();
-            try
-            {
-                PositionAllBarsCore();
-            }
-            finally
-            {
-                layoutInProgress = false;
-            }
-        }
-
-        private void PositionAllBarsCore()
-        {
-            int index;
-            for (index = 0; index < bars.Length; index++)
-            {
-                if (bars[index].Thickness > 0)
-                {
-                    bars[index].PositionAppBar();
-                }
-            }
-        }
-
-        private void ConfigureBarThicknesses()
-        {
-            int index;
-            for (index = 0; index < bars.Length; index++)
-            {
-                if (bars[index].Edge == AppBarEdge.Left)
-                {
-                    bars[index].SetThickness(settings.Left);
-                }
-                else if (bars[index].Edge == AppBarEdge.Top)
-                {
-                    bars[index].SetThickness(settings.Top);
-                }
-                else if (bars[index].Edge == AppBarEdge.Bottom)
-                {
-                    bars[index].SetThickness(settings.Bottom);
-                }
-            }
-        }
-
-        private void DeactivateBars()
-        {
-            layoutTimer.Stop();
-            reRegisterRequested = false;
-            bool previousLayoutState = layoutInProgress;
-            layoutInProgress = true;
-            try
-            {
-                int index;
-                for (index = bars.Length - 1; index >= 0; index--)
-                {
-                    bars[index].UnregisterAppBar();
-                }
-
-                for (index = 0; index < bars.Length; index++)
-                {
-                    bars[index].Hide();
-                }
-            }
-            finally
-            {
-                layoutInProgress = previousLayoutState;
-            }
-        }
-
-        private void Shutdown()
+        private void Shutdown(bool restoreImage)
         {
             if (closing)
             {
@@ -1007,1142 +777,880 @@ namespace Awake.SafeScreen
             }
 
             closing = true;
-            layoutTimer.Stop();
+            evaluateTimer.Stop();
             watchdogTimer.Stop();
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             SystemEvents.SessionEnding -= OnSessionEnding;
 
-            int index;
-            for (index = bars.Length - 1; index >= 0; index--)
+            HideBar();
+            if (restoreImage && shrinkApplied)
             {
-                bars[index].UnregisterAppBar();
+                DisplayConfig.Restore();
             }
 
             trayIcon.Visible = false;
             trayIcon.Dispose();
-
-            for (index = 0; index < bars.Length; index++)
-            {
-                bars[index].Close();
-                bars[index].Dispose();
-            }
-
-            layoutTimer.Dispose();
+            bar.Close();
+            bar.Dispose();
+            evaluateTimer.Dispose();
             watchdogTimer.Dispose();
             ExitThread();
         }
     }
 
-    internal sealed class FullScreenPickerForm : Form
+    internal sealed class SetupForm : Form
     {
-        private const int HitDistance = 26;
-        private const int Snap = 5;
-        private readonly Rectangle monitor;
-        private readonly RoundedPanel hud;
-        private readonly Label areaLabel;
-        private readonly Label edgeLabel;
-        private readonly Button leftEdgeButton;
-        private readonly Button topEdgeButton;
-        private readonly Button bottomEdgeButton;
-        private PickerEdge activeEdge;
-        private bool dragging;
-        private int leftMargin;
-        private int topMargin;
-        private int bottomMargin;
-
-        internal FullScreenPickerForm(GuardSettings current)
+        private sealed class Choice
         {
-            monitor = Screen.PrimaryScreen.Bounds;
-            leftMargin = current.Left;
-            topMargin = current.Top;
-            bottomMargin = current.Bottom;
-            activeEdge = PickerEdge.Left;
+            internal MonitorIdentity Monitor;
+            internal Rectangle Bounds;
+            internal Size Signal;
 
-            Text = "SafeScreen — полноэкранный выбор области";
-            Icon = SafeScreenBrand.AppIcon;
-            Font = SystemFonts.MessageBoxFont;
-            AutoScaleMode = AutoScaleMode.None;
-            BackColor = SafeScreenTheme.Canvas;
-            ForeColor = SafeScreenTheme.Text;
-            FormBorderStyle = FormBorderStyle.None;
-            KeyPreview = true;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            ShowIcon = false;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.Manual;
-            TopMost = true;
-            Bounds = monitor;
-            Opacity = 0.94;
-            DoubleBuffered = true;
-            Cursor = Cursors.Cross;
-
-            hud = new RoundedPanel();
-            hud.Size = new Size(620, 196);
-            hud.CornerRadius = 22;
-            hud.BackColor = SafeScreenTheme.Panel;
-            hud.Padding = new Padding(20, 14, 20, 14);
-            Controls.Add(hud);
-
-            PictureBox logo = new PictureBox();
-            logo.Image = SafeScreenBrand.LoadLogo();
-            logo.SizeMode = PictureBoxSizeMode.Zoom;
-            logo.SetBounds(20, 17, 54, 54);
-            hud.Controls.Add(logo);
-
-            Label title = new Label();
-            title.AutoSize = true;
-            title.Font = SafeScreenTheme.DisplayFont(16, FontStyle.Bold);
-            title.ForeColor = SafeScreenTheme.Text;
-            title.Text = "Выбери видимую область";
-            title.Location = new Point(86, 15);
-            hud.Controls.Add(title);
-
-            Label hint = new Label();
-            hint.AutoSize = true;
-            hint.Font = SafeScreenTheme.BodyFont(9, FontStyle.Regular);
-            hint.ForeColor = SafeScreenTheme.Muted;
-            hint.Text = "Тяни голубую рамку. Правый верхний угол закреплён.";
-            hint.Location = new Point(88, 47);
-            hud.Controls.Add(hint);
-
-            areaLabel = new Label();
-            areaLabel.AutoSize = true;
-            areaLabel.Font = SafeScreenTheme.DisplayFont(13, FontStyle.Bold);
-            areaLabel.ForeColor = SafeScreenTheme.CyanBright;
-            areaLabel.Location = new Point(22, 86);
-            hud.Controls.Add(areaLabel);
-
-            edgeLabel = new Label();
-            edgeLabel.AutoSize = true;
-            edgeLabel.Font = SafeScreenTheme.BodyFont(8, FontStyle.Regular);
-            edgeLabel.ForeColor = SafeScreenTheme.Muted;
-            edgeLabel.Location = new Point(23, 116);
-            hud.Controls.Add(edgeLabel);
-
-            leftEdgeButton = CreateHudEdgeButton("Слева", PickerEdge.Left);
-            leftEdgeButton.Location = new Point(22, 148);
-            hud.Controls.Add(leftEdgeButton);
-            topEdgeButton = CreateHudEdgeButton("Сверху", PickerEdge.Top);
-            topEdgeButton.Location = new Point(130, 148);
-            hud.Controls.Add(topEdgeButton);
-            bottomEdgeButton = CreateHudEdgeButton("Снизу", PickerEdge.Bottom);
-            bottomEdgeButton.Location = new Point(238, 148);
-            hud.Controls.Add(bottomEdgeButton);
-
-            Button save = CreateHudButton("Сохранить", true);
-            save.Location = new Point(484, 86);
-            save.Click += OnSave;
-            hud.Controls.Add(save);
-
-            Button cancel = CreateHudButton("Отмена", false);
-            cancel.Location = new Point(484, 137);
-            cancel.Click += OnCancel;
-            hud.Controls.Add(cancel);
-
-            Shown += OnShown;
-            UpdateLabels();
-        }
-
-        internal GuardSettings SelectedSettings { get; private set; }
-
-        protected override bool ShowWithoutActivation
-        {
-            get { return false; }
-        }
-
-        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
-        {
-            Keys key = keyData & Keys.KeyCode;
-            int step = (keyData & Keys.Shift) == Keys.Shift ? 20 : 5;
-            if (key == Keys.Escape)
+            public override string ToString()
             {
-                DialogResult = DialogResult.Cancel;
-                Close();
-                return true;
-            }
-            if (key == Keys.Enter)
-            {
-                SaveSelection();
-                return true;
-            }
-            if (key == Keys.Space)
-            {
-                activeEdge = activeEdge == PickerEdge.Left ? PickerEdge.Top :
-                    activeEdge == PickerEdge.Top ? PickerEdge.Bottom : PickerEdge.Left;
-                UpdateLabels();
-                Invalidate();
-                return true;
-            }
-            if (activeEdge == PickerEdge.Left && key == Keys.Left)
-            {
-                leftMargin -= step;
-            }
-            else if (activeEdge == PickerEdge.Left && key == Keys.Right)
-            {
-                leftMargin += step;
-            }
-            else if (activeEdge == PickerEdge.Top && key == Keys.Up)
-            {
-                topMargin -= step;
-            }
-            else if (activeEdge == PickerEdge.Top && key == Keys.Down)
-            {
-                topMargin += step;
-            }
-            else if (activeEdge == PickerEdge.Bottom && key == Keys.Up)
-            {
-                bottomMargin += step;
-            }
-            else if (activeEdge == PickerEdge.Bottom && key == Keys.Down)
-            {
-                bottomMargin -= step;
-            }
-            else
-            {
-                return base.ProcessCmdKey(ref message, keyData);
-            }
-            NormalizeMargins();
-            UpdateLabels();
-            UpdateHudBounds();
-            Invalidate();
-            return true;
-        }
-
-        protected override void OnPaint(PaintEventArgs eventArgs)
-        {
-            base.OnPaint(eventArgs);
-            Graphics graphics = eventArgs.Graphics;
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle full = ClientRectangle;
-            Rectangle safe = GetSafeRectangle();
-
-            using (SolidBrush excluded = new SolidBrush(SafeScreenTheme.Canvas))
-            {
-                graphics.FillRectangle(excluded, full);
-            }
-            DrawDamagePattern(graphics, full, safe);
-            using (SolidBrush safeFill = new SolidBrush(Color.FromArgb(18, 28, 33)))
-            {
-                graphics.FillRectangle(safeFill, safe);
-            }
-            using (Pen border = new Pen(SafeScreenTheme.Cyan, 5))
-            {
-                graphics.DrawRectangle(border, safe.Left + 2, safe.Top + 2,
-                    Math.Max(1, safe.Width - 5), Math.Max(1, safe.Height - 5));
-            }
-
-            DrawHandle(graphics, safe, PickerEdge.Left);
-            DrawHandle(graphics, safe, PickerEdge.Top);
-            DrawHandle(graphics, safe, PickerEdge.Bottom);
-
-            DrawExcludedLabels(graphics, safe);
-
-            using (Font labelFont = SafeScreenTheme.BodyFont(10, FontStyle.Bold))
-            using (SolidBrush labelBrush = new SolidBrush(SafeScreenTheme.Text))
-            {
-                graphics.DrawString("ВИДИМАЯ РАБОЧАЯ ОБЛАСТЬ", labelFont, labelBrush,
-                    safe.Left + 24, safe.Bottom - 48);
+                return string.Format(
+                    "{0} – {1} × {2}",
+                    Monitor.Name,
+                    Signal.Width,
+                    Signal.Height);
             }
         }
 
-        protected override void OnMouseDown(MouseEventArgs eventArgs)
+        private readonly GuardSettings current;
+        private readonly ComboBox monitorInput;
+        private readonly NumericUpDown stripInput;
+
+        internal SetupForm(GuardSettings current, DisplayState state)
         {
-            base.OnMouseDown(eventArgs);
-            if (eventArgs.Button != MouseButtons.Left)
-            {
-                return;
-            }
-            PickerEdge? hit = HitTest(eventArgs.Location);
-            if (!hit.HasValue)
-            {
-                return;
-            }
-            activeEdge = hit.Value;
-            dragging = true;
-            Capture = true;
-            UpdateFromPoint(eventArgs.Location);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs eventArgs)
-        {
-            base.OnMouseMove(eventArgs);
-            if (dragging)
-            {
-                UpdateFromPoint(eventArgs.Location);
-                return;
-            }
-            PickerEdge? hit = HitTest(eventArgs.Location);
-            Cursor = !hit.HasValue ? Cursors.Cross :
-                hit.Value == PickerEdge.Left ? Cursors.SizeWE : Cursors.SizeNS;
-        }
-
-        protected override void OnMouseUp(MouseEventArgs eventArgs)
-        {
-            base.OnMouseUp(eventArgs);
-            dragging = false;
-            Capture = false;
-        }
-
-        protected override void OnResize(EventArgs eventArgs)
-        {
-            base.OnResize(eventArgs);
-            UpdateHudBounds();
-        }
-
-        private static Button CreateHudButton(string text, bool primary)
-        {
-            Button button = new Button();
-            button.Text = text;
-            button.Size = new Size(112, 42);
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 1;
-            button.Font = SafeScreenTheme.BodyFont(9, FontStyle.Bold);
-            button.Cursor = Cursors.Hand;
-            if (primary)
-            {
-                button.BackColor = SafeScreenTheme.Cyan;
-                button.ForeColor = SafeScreenTheme.Canvas;
-                button.FlatAppearance.BorderColor = SafeScreenTheme.CyanBright;
-            }
-            else
-            {
-                button.BackColor = SafeScreenTheme.PanelRaised;
-                button.ForeColor = SafeScreenTheme.Text;
-                button.FlatAppearance.BorderColor = SafeScreenTheme.Border;
-            }
-            return button;
-        }
-
-        private Button CreateHudEdgeButton(string text, PickerEdge edge)
-        {
-            Button button = new Button();
-            button.Text = text;
-            button.Size = new Size(98, 32);
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 1;
-            button.Font = SafeScreenTheme.BodyFont(8, FontStyle.Bold);
-            button.Cursor = Cursors.Hand;
-            button.Tag = edge;
-            button.Click += delegate
-            {
-                activeEdge = edge;
-                UpdateLabels();
-                Invalidate();
-                Focus();
-            };
-            return button;
-        }
-
-        private void OnShown(object sender, EventArgs eventArgs)
-        {
-            Bounds = monitor;
-            UpdateHudBounds();
-            Activate();
-            Focus();
-        }
-
-        private void OnSave(object sender, EventArgs eventArgs)
-        {
-            SaveSelection();
-        }
-
-        private void OnCancel(object sender, EventArgs eventArgs)
-        {
-            DialogResult = DialogResult.Cancel;
-            Close();
-        }
-
-        private void SaveSelection()
-        {
-            SelectedSettings = new GuardSettings(true, leftMargin, topMargin, bottomMargin);
-            DialogResult = DialogResult.OK;
-            Close();
-        }
-
-        private Rectangle GetSafeRectangle()
-        {
-            return Rectangle.FromLTRB(
-                leftMargin,
-                topMargin,
-                monitor.Width,
-                Math.Max(topMargin + 1, monitor.Height - bottomMargin));
-        }
-
-        private PickerEdge? HitTest(Point point)
-        {
-            Rectangle safe = GetSafeRectangle();
-            if (point.Y >= safe.Top - HitDistance && point.Y <= safe.Bottom + HitDistance &&
-                Math.Abs(point.X - safe.Left) <= HitDistance)
-            {
-                return PickerEdge.Left;
-            }
-            if (point.X >= safe.Left - HitDistance && point.X <= safe.Right &&
-                Math.Abs(point.Y - safe.Top) <= HitDistance)
-            {
-                return PickerEdge.Top;
-            }
-            if (point.X >= safe.Left - HitDistance && point.X <= safe.Right &&
-                Math.Abs(point.Y - safe.Bottom) <= HitDistance)
-            {
-                return PickerEdge.Bottom;
-            }
-            return null;
-        }
-
-        private void UpdateFromPoint(Point point)
-        {
-            if (activeEdge == PickerEdge.Left)
-            {
-                leftMargin = SnapValue(point.X);
-            }
-            else if (activeEdge == PickerEdge.Top)
-            {
-                topMargin = SnapValue(point.Y);
-            }
-            else
-            {
-                bottomMargin = SnapValue(monitor.Height - point.Y);
-            }
-            NormalizeMargins();
-            UpdateLabels();
-            UpdateHudBounds();
-            Invalidate();
-        }
-
-        private void NormalizeMargins()
-        {
-            int minimumWidth = Math.Min(640, monitor.Width);
-            int minimumHeight = Math.Min(480, monitor.Height);
-            leftMargin = Math.Max(0, Math.Min(monitor.Width - minimumWidth, leftMargin));
-            topMargin = Math.Max(0, Math.Min(monitor.Height - minimumHeight, topMargin));
-            bottomMargin = Math.Max(0,
-                Math.Min(monitor.Height - minimumHeight - topMargin, bottomMargin));
-        }
-
-        private static int SnapValue(int value)
-        {
-            return (int)Math.Round(value / (double)Snap) * Snap;
-        }
-
-        private void UpdateLabels()
-        {
-            areaLabel.Text = string.Format("{0} × {1} px",
-                monitor.Width - leftMargin,
-                monitor.Height - topMargin - bottomMargin);
-            edgeLabel.Text = string.Format("Слева {0}  ·  Сверху {1}  ·  Снизу {2}  ·  стрелки: {3}",
-                leftMargin,
-                topMargin,
-                bottomMargin,
-                activeEdge == PickerEdge.Left ? "левая" :
-                    activeEdge == PickerEdge.Top ? "верхняя" : "нижняя");
-            StyleHudEdgeButton(leftEdgeButton, activeEdge == PickerEdge.Left);
-            StyleHudEdgeButton(topEdgeButton, activeEdge == PickerEdge.Top);
-            StyleHudEdgeButton(bottomEdgeButton, activeEdge == PickerEdge.Bottom);
-        }
-
-        private static void StyleHudEdgeButton(Button button, bool active)
-        {
-            if (button == null)
-            {
-                return;
-            }
-            button.BackColor = active ? SafeScreenTheme.CyanDeep : SafeScreenTheme.PanelRaised;
-            button.ForeColor = active ? SafeScreenTheme.CyanBright : SafeScreenTheme.Muted;
-            button.FlatAppearance.BorderColor = active ? SafeScreenTheme.Cyan : SafeScreenTheme.Border;
-        }
-
-        private void UpdateHudBounds()
-        {
-            if (hud == null)
-            {
-                return;
-            }
-            Rectangle safe = GetSafeRectangle();
-            int x = Math.Max(safe.Left + 28, safe.Right - hud.Width - 36);
-            int y = Math.Max(safe.Top + 28, 28);
-            x = Math.Min(Math.Max(12, Width - hud.Width - 12), x);
-            y = Math.Min(Math.Max(12, Height - hud.Height - 12), y);
-            hud.Location = new Point(x, y);
-            hud.BringToFront();
-        }
-
-        private void DrawDamagePattern(Graphics graphics, Rectangle full, Rectangle safe)
-        {
-            GraphicsState state = graphics.Save();
-            using (Region excludedRegion = new Region(full))
-            {
-                excludedRegion.Exclude(safe);
-                graphics.SetClip(excludedRegion, CombineMode.Replace);
-            }
-            using (Pen pen = new Pen(Color.FromArgb(88, SafeScreenTheme.Scarlet), 1))
-            {
-                int offset;
-                for (offset = -full.Height; offset < full.Width; offset += 24)
-                {
-                    graphics.DrawLine(pen, offset, full.Bottom, offset + full.Height, full.Top);
-                }
-            }
-            graphics.Restore(state);
-        }
-
-        private void DrawExcludedLabels(Graphics graphics, Rectangle safe)
-        {
-            using (Font font = SafeScreenTheme.BodyFont(9, FontStyle.Bold))
-            using (SolidBrush brush = new SolidBrush(SafeScreenTheme.Scarlet))
-            {
-                if (leftMargin >= 48)
-                {
-                    graphics.TranslateTransform(20, safe.Top + Math.Max(80, safe.Height / 2));
-                    graphics.RotateTransform(-90);
-                    graphics.DrawString("ИСКЛЮЧЕНО · " + leftMargin + " px", font, brush, 0, 0);
-                    graphics.ResetTransform();
-                }
-                if (topMargin >= 32)
-                {
-                    graphics.DrawString("ИСКЛЮЧЕНО · " + topMargin + " px", font, brush,
-                        safe.Left + 24, 11);
-                }
-                if (bottomMargin >= 32)
-                {
-                    graphics.DrawString("ИСКЛЮЧЕНО · " + bottomMargin + " px", font, brush,
-                        safe.Left + 24, safe.Bottom + 14);
-                }
-            }
-        }
-
-        private void DrawHandle(Graphics graphics, Rectangle safe, PickerEdge edge)
-        {
-            bool active = edge == activeEdge;
-            Color color = active ? SafeScreenTheme.CyanBright : SafeScreenTheme.Cyan;
-            using (Pen pen = new Pen(color, active ? 8 : 5))
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                if (edge == PickerEdge.Left)
-                {
-                    int y = safe.Top + safe.Height / 2;
-                    graphics.DrawLine(pen, safe.Left, safe.Top + 10, safe.Left, safe.Bottom - 10);
-                    graphics.FillEllipse(brush, safe.Left - 11, y - 28, 22, 56);
-                }
-                else
-                {
-                    int y = edge == PickerEdge.Top ? safe.Top : safe.Bottom;
-                    int x = safe.Left + safe.Width / 2;
-                    graphics.DrawLine(pen, safe.Left + 10, y, safe.Right - 10, y);
-                    graphics.FillEllipse(brush, x - 28, y - 11, 56, 22);
-                }
-            }
-        }
-    }
-
-    internal enum PickerEdge
-    {
-        Left,
-        Top,
-        Bottom
-    }
-
-    internal sealed class ScreenAreaPicker : Control
-    {
-        private const int HitDistance = 14;
-        private const int Snap = 5;
-        private readonly Rectangle monitor;
-        private PickerEdge activeEdge;
-        private bool dragging;
-        private int leftMargin;
-        private int topMargin;
-        private int bottomMargin;
-
-        internal ScreenAreaPicker(GuardSettings current)
-        {
-            monitor = Screen.PrimaryScreen.Bounds;
-            leftMargin = current.Left;
-            topMargin = current.Top;
-            bottomMargin = current.Bottom;
-            activeEdge = PickerEdge.Left;
-            DoubleBuffered = true;
-            TabStop = true;
-            SetStyle(ControlStyles.Selectable, true);
-            AccessibleName = "Выбор рабочей области экрана";
-            AccessibleDescription = "Перетащи левую, верхнюю или нижнюю границу светлой области. Правый край закреплён.";
-            BackColor = SafeScreenTheme.Panel;
-            MinimumSize = new Size(420, 250);
-        }
-
-        internal event EventHandler MarginsChanged;
-
-        internal int LeftMargin { get { return leftMargin; } }
-        internal int TopMargin { get { return topMargin; } }
-        internal int BottomMargin { get { return bottomMargin; } }
-
-        internal PickerEdge ActiveEdge
-        {
-            get { return activeEdge; }
-            set
-            {
-                activeEdge = value;
-                Focus();
-                Invalidate();
-            }
-        }
-
-        protected override bool IsInputKey(Keys keyData)
-        {
-            Keys key = keyData & Keys.KeyCode;
-            if (key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down)
-            {
-                return true;
-            }
-            return base.IsInputKey(keyData);
-        }
-
-        protected override void OnPaint(PaintEventArgs eventArgs)
-        {
-            base.OnPaint(eventArgs);
-            Graphics graphics = eventArgs.Graphics;
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.Clear(BackColor);
-
-            Rectangle frame = GetMonitorRectangle();
-            using (SolidBrush shadow = new SolidBrush(Color.FromArgb(65, 0, 0, 0)))
-            {
-                graphics.FillRectangle(shadow, new Rectangle(frame.X + 7, frame.Y + 8, frame.Width, frame.Height));
-            }
-            using (SolidBrush bezel = new SolidBrush(SafeScreenTheme.Border))
-            {
-                graphics.FillRectangle(bezel, frame);
-            }
-
-            Rectangle canvas = Rectangle.Inflate(frame, -5, -5);
-            using (SolidBrush excluded = new SolidBrush(SafeScreenTheme.Canvas))
-            {
-                graphics.FillRectangle(excluded, canvas);
-            }
-
-            DrawDamagePattern(graphics, canvas);
-            Rectangle safe = GetSafeRectangle(canvas);
-            using (SolidBrush safeFill = new SolidBrush(Color.FromArgb(27, 61, 70)))
-            {
-                graphics.FillRectangle(safeFill, safe);
-            }
-            using (Pen safeBorder = new Pen(SafeScreenTheme.Cyan, 3))
-            {
-                graphics.DrawRectangle(safeBorder, safe);
-            }
-
-            DrawEdgeHandle(graphics, safe, PickerEdge.Left);
-            DrawEdgeHandle(graphics, safe, PickerEdge.Top);
-            DrawEdgeHandle(graphics, safe, PickerEdge.Bottom);
-
-            using (Font titleFont = new Font(Font.FontFamily, 10, FontStyle.Bold))
-            using (SolidBrush titleBrush = new SolidBrush(SafeScreenTheme.Text))
-            using (SolidBrush detailBrush = new SolidBrush(SafeScreenTheme.Muted))
-            {
-                string title = "РАБОЧАЯ ОБЛАСТЬ";
-                SizeF titleSize = graphics.MeasureString(title, titleFont);
-                if (safe.Width > titleSize.Width + 20 && safe.Height > 58)
-                {
-                    graphics.DrawString(title, titleFont, titleBrush, safe.Left + 14, safe.Top + 14);
-                    graphics.DrawString(
-                        string.Format("{0} × {1} px", monitor.Width - leftMargin,
-                            monitor.Height - topMargin - bottomMargin),
-                        Font,
-                        detailBrush,
-                        safe.Left + 14,
-                        safe.Top + 34);
-                }
-            }
-
-            if (Focused)
-            {
-                ControlPaint.DrawFocusRectangle(graphics, Rectangle.Inflate(ClientRectangle, -2, -2));
-            }
-        }
-
-        protected override void OnMouseDown(MouseEventArgs eventArgs)
-        {
-            base.OnMouseDown(eventArgs);
-            if (eventArgs.Button != MouseButtons.Left)
-            {
-                return;
-            }
-            Focus();
-            PickerEdge? hit = HitTest(eventArgs.Location);
-            if (hit.HasValue)
-            {
-                activeEdge = hit.Value;
-                dragging = true;
-                Capture = true;
-                UpdateFromPoint(eventArgs.Location);
-            }
-        }
-
-        protected override void OnMouseMove(MouseEventArgs eventArgs)
-        {
-            base.OnMouseMove(eventArgs);
-            if (dragging)
-            {
-                UpdateFromPoint(eventArgs.Location);
-                return;
-            }
-
-            PickerEdge? hit = HitTest(eventArgs.Location);
-            Cursor = !hit.HasValue ? Cursors.Default :
-                hit.Value == PickerEdge.Left ? Cursors.SizeWE : Cursors.SizeNS;
-        }
-
-        protected override void OnMouseUp(MouseEventArgs eventArgs)
-        {
-            base.OnMouseUp(eventArgs);
-            dragging = false;
-            Capture = false;
-        }
-
-        protected override void OnKeyDown(KeyEventArgs eventArgs)
-        {
-            int step = eventArgs.Shift ? 20 : 5;
-            bool changed = false;
-            if (eventArgs.KeyCode == Keys.Space)
-            {
-                activeEdge = activeEdge == PickerEdge.Left ? PickerEdge.Top :
-                    activeEdge == PickerEdge.Top ? PickerEdge.Bottom : PickerEdge.Left;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Left && eventArgs.KeyCode == Keys.Left)
-            {
-                leftMargin -= step;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Left && eventArgs.KeyCode == Keys.Right)
-            {
-                leftMargin += step;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Top && eventArgs.KeyCode == Keys.Up)
-            {
-                topMargin -= step;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Top && eventArgs.KeyCode == Keys.Down)
-            {
-                topMargin += step;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Bottom && eventArgs.KeyCode == Keys.Up)
-            {
-                bottomMargin += step;
-                changed = true;
-            }
-            else if (activeEdge == PickerEdge.Bottom && eventArgs.KeyCode == Keys.Down)
-            {
-                bottomMargin -= step;
-                changed = true;
-            }
-
-            if (changed)
-            {
-                NormalizeMargins();
-                eventArgs.Handled = true;
-                eventArgs.SuppressKeyPress = true;
-                NotifyChanged();
-            }
-            base.OnKeyDown(eventArgs);
-        }
-
-        private Rectangle GetMonitorRectangle()
-        {
-            Rectangle available = Rectangle.Inflate(ClientRectangle, -28, -24);
-            float screenRatio = monitor.Width / (float)Math.Max(1, monitor.Height);
-            int width = available.Width;
-            int height = (int)Math.Round(width / screenRatio);
-            if (height > available.Height)
-            {
-                height = available.Height;
-                width = (int)Math.Round(height * screenRatio);
-            }
-            return new Rectangle(
-                available.Left + (available.Width - width) / 2,
-                available.Top + (available.Height - height) / 2,
-                width,
-                height);
-        }
-
-        private Rectangle GetSafeRectangle(Rectangle canvas)
-        {
-            int left = canvas.Left + Scale(leftMargin, monitor.Width, canvas.Width);
-            int top = canvas.Top + Scale(topMargin, monitor.Height, canvas.Height);
-            int bottom = canvas.Bottom - Scale(bottomMargin, monitor.Height, canvas.Height);
-            return Rectangle.FromLTRB(left, top, canvas.Right, Math.Max(top + 1, bottom));
-        }
-
-        private static int Scale(int value, int sourceMaximum, int targetMaximum)
-        {
-            return (int)Math.Round(value * targetMaximum / (double)Math.Max(1, sourceMaximum));
-        }
-
-        private PickerEdge? HitTest(Point point)
-        {
-            Rectangle canvas = Rectangle.Inflate(GetMonitorRectangle(), -5, -5);
-            Rectangle safe = GetSafeRectangle(canvas);
-            if (point.Y >= safe.Top - HitDistance && point.Y <= safe.Bottom + HitDistance &&
-                Math.Abs(point.X - safe.Left) <= HitDistance)
-            {
-                return PickerEdge.Left;
-            }
-            if (point.X >= safe.Left - HitDistance && point.X <= safe.Right + HitDistance &&
-                Math.Abs(point.Y - safe.Top) <= HitDistance)
-            {
-                return PickerEdge.Top;
-            }
-            if (point.X >= safe.Left - HitDistance && point.X <= safe.Right + HitDistance &&
-                Math.Abs(point.Y - safe.Bottom) <= HitDistance)
-            {
-                return PickerEdge.Bottom;
-            }
-            return null;
-        }
-
-        private void UpdateFromPoint(Point point)
-        {
-            Rectangle canvas = Rectangle.Inflate(GetMonitorRectangle(), -5, -5);
-            if (activeEdge == PickerEdge.Left)
-            {
-                leftMargin = SnapValue((point.X - canvas.Left) * monitor.Width /
-                    Math.Max(1, canvas.Width));
-            }
-            else if (activeEdge == PickerEdge.Top)
-            {
-                topMargin = SnapValue((point.Y - canvas.Top) * monitor.Height /
-                    Math.Max(1, canvas.Height));
-            }
-            else
-            {
-                bottomMargin = SnapValue((canvas.Bottom - point.Y) * monitor.Height /
-                    Math.Max(1, canvas.Height));
-            }
-            NormalizeMargins();
-            NotifyChanged();
-        }
-
-        private void NormalizeMargins()
-        {
-            int minimumWidth = Math.Min(640, monitor.Width);
-            int minimumHeight = Math.Min(480, monitor.Height);
-            leftMargin = Math.Max(0, Math.Min(monitor.Width - minimumWidth, leftMargin));
-            topMargin = Math.Max(0, Math.Min(monitor.Height - minimumHeight, topMargin));
-            bottomMargin = Math.Max(
-                0,
-                Math.Min(monitor.Height - minimumHeight - topMargin, bottomMargin));
-        }
-
-        private static int SnapValue(int value)
-        {
-            return (int)Math.Round(value / (double)Snap) * Snap;
-        }
-
-        private void NotifyChanged()
-        {
-            Invalidate();
-            if (MarginsChanged != null)
-            {
-                MarginsChanged(this, EventArgs.Empty);
-            }
-        }
-
-        private void DrawDamagePattern(Graphics graphics, Rectangle canvas)
-        {
-            using (Pen pen = new Pen(Color.FromArgb(70, SafeScreenTheme.Scarlet), 1))
-            {
-                int offset;
-                for (offset = -canvas.Height; offset < canvas.Width; offset += 18)
-                {
-                    graphics.DrawLine(pen, canvas.Left + offset, canvas.Bottom,
-                        canvas.Left + offset + canvas.Height, canvas.Top);
-                }
-            }
-        }
-
-        private void DrawEdgeHandle(Graphics graphics, Rectangle safe, PickerEdge edge)
-        {
-            bool active = edge == activeEdge;
-            Color color = active ? SafeScreenTheme.CyanBright : SafeScreenTheme.Cyan;
-            float width = active ? 6 : 3;
-            using (Pen pen = new Pen(color, width))
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                if (edge == PickerEdge.Left)
-                {
-                    int y = safe.Top + safe.Height / 2;
-                    graphics.DrawLine(pen, safe.Left, safe.Top + 6, safe.Left, safe.Bottom - 6);
-                    graphics.FillEllipse(brush, safe.Left - 7, y - 15, 14, 30);
-                }
-                else
-                {
-                    int y = edge == PickerEdge.Top ? safe.Top : safe.Bottom;
-                    int x = safe.Left + safe.Width / 2;
-                    graphics.DrawLine(pen, safe.Left + 6, y, safe.Right - 6, y);
-                    graphics.FillEllipse(brush, x - 15, y - 7, 30, 14);
-                }
-            }
-        }
-    }
-
-    internal sealed class SettingsForm : Form
-    {
-        private readonly ScreenAreaPicker picker;
-        private readonly CheckBox enabledInput;
-        private readonly Label areaLabel;
-        private readonly Label marginsLabel;
-        private readonly Button leftEdgeButton;
-        private readonly Button topEdgeButton;
-        private readonly Button bottomEdgeButton;
-
-        internal SettingsForm(GuardSettings current)
-        {
-            Text = "SafeScreen — выбрать рабочую область";
+            this.current = current;
+            Text = "SafeScreen – poškodený monitor";
             Icon = SafeScreenBrand.AppIcon;
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Dpi;
-            BackColor = SafeScreenTheme.Canvas;
-            ForeColor = SafeScreenTheme.Text;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ShowInTaskbar = true;
-            StartPosition = FormStartPosition.Manual;
+            StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
-            ClientSize = new Size(650, 610);
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Padding = new Padding(14);
 
             TableLayoutPanel layout = new TableLayoutPanel();
-            layout.Dock = DockStyle.Fill;
-            layout.Padding = new Padding(24, 22, 24, 20);
-            layout.ColumnCount = 1;
-            layout.RowCount = 7;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            layout.AutoSize = true;
+            layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            layout.ColumnCount = 2;
             Controls.Add(layout);
 
-            Panel header = new Panel();
-            header.Dock = DockStyle.Fill;
-            PictureBox logo = new PictureBox();
-            logo.Image = SafeScreenBrand.LoadLogo();
-            logo.SizeMode = PictureBoxSizeMode.Zoom;
-            logo.SetBounds(0, 0, 52, 52);
-            header.Controls.Add(logo);
+            layout.Controls.Add(CreateLabel("Poškodený monitor:"), 0, 0);
+            monitorInput = new ComboBox();
+            monitorInput.DropDownStyle = ComboBoxStyle.DropDownList;
+            monitorInput.Width = 340;
+            monitorInput.Margin = new Padding(3, 6, 3, 6);
+            layout.Controls.Add(monitorInput, 1, 0);
 
-            Label title = CreateLabel("Выбери видимую область", 16, FontStyle.Bold,
-                SafeScreenTheme.Text);
-            title.Font = SafeScreenTheme.DisplayFont(16, FontStyle.Bold);
-            title.SetBounds(66, 4, 500, 28);
-            header.Controls.Add(title);
-            Label subtitle = CreateLabel("Всё снаружи будет закрыто и недоступно окнам.", 9,
-                FontStyle.Regular, SafeScreenTheme.Muted);
-            subtitle.SetBounds(67, 34, 520, 22);
-            header.Controls.Add(subtitle);
-            layout.Controls.Add(header, 0, 0);
+            layout.Controls.Add(CreateLabel("Výška poškodeného pásu dole (px):"), 0, 1);
+            stripInput = new NumericUpDown();
+            stripInput.Minimum = 1;
+            stripInput.Maximum = 4000;
+            stripInput.Width = 90;
+            stripInput.Margin = new Padding(3, 6, 3, 6);
+            layout.Controls.Add(stripInput, 1, 1);
 
-            Label instruction = CreateLabel(
-                "Потяни мышкой левую, верхнюю или нижнюю границу голубой области. Правый край закреплён.",
-                10, FontStyle.Regular, SafeScreenTheme.Text);
-            instruction.AutoSize = true;
-            instruction.MaximumSize = new Size(590, 0);
-            instruction.Margin = new Padding(0, 4, 0, 10);
-            layout.Controls.Add(instruction, 0, 1);
-
-            picker = new ScreenAreaPicker(current);
-            picker.Dock = DockStyle.Fill;
-            picker.Margin = new Padding(0, 0, 0, 8);
-            picker.MarginsChanged += OnPickerChanged;
-            layout.Controls.Add(picker, 0, 2);
-
-            RoundedPanel stats = new RoundedPanel();
-            stats.Dock = DockStyle.Fill;
-            stats.CornerRadius = 12;
-            stats.BackColor = SafeScreenTheme.PanelRaised;
-            stats.Padding = new Padding(14, 7, 14, 6);
-            areaLabel = CreateLabel("", 10, FontStyle.Bold, SafeScreenTheme.CyanBright);
-            areaLabel.SetBounds(14, 7, 260, 30);
-            marginsLabel = CreateLabel("", 9, FontStyle.Regular, SafeScreenTheme.Muted);
-            marginsLabel.SetBounds(270, 7, 300, 30);
-            marginsLabel.TextAlign = ContentAlignment.MiddleRight;
-            stats.Controls.Add(areaLabel);
-            stats.Controls.Add(marginsLabel);
-            layout.Controls.Add(stats, 0, 3);
-
-            FlowLayoutPanel edgeButtons = new FlowLayoutPanel();
-            edgeButtons.Dock = DockStyle.Fill;
-            edgeButtons.FlowDirection = FlowDirection.LeftToRight;
-            edgeButtons.WrapContents = false;
-            edgeButtons.Padding = new Padding(0, 7, 0, 0);
-            leftEdgeButton = CreateEdgeButton("↔ Левая граница", PickerEdge.Left);
-            topEdgeButton = CreateEdgeButton("↕ Верхняя граница", PickerEdge.Top);
-            bottomEdgeButton = CreateEdgeButton("↕ Нижняя граница", PickerEdge.Bottom);
-            edgeButtons.Controls.Add(leftEdgeButton);
-            edgeButtons.Controls.Add(topEdgeButton);
-            edgeButtons.Controls.Add(bottomEdgeButton);
-            layout.Controls.Add(edgeButtons, 0, 4);
-
-            enabledInput = new CheckBox();
-            enabledInput.AutoSize = true;
-            enabledInput.Text = "Включить ограничения после сохранения";
-            enabledInput.Checked = current.Enabled;
-            enabledInput.ForeColor = SafeScreenTheme.Text;
-            enabledInput.Margin = new Padding(2, 7, 0, 0);
-            layout.Controls.Add(enabledInput, 0, 5);
+            Label info = CreateLabel(
+                "Celá plocha vrátane panela úloh sa zmenší nad pás. Horný okraj zostáva na mieste, " +
+                "ostatné monitory sa nemenia.\n\n" +
+                "Skúška sa po " + SafeScreenSettings.TrialSeconds + " sekundách sama vráti späť, " +
+                "ak ju nepotvrdíte. Nastavenie sa uloží až po potvrdení.");
+            info.MaximumSize = new Size(560, 0);
+            info.Margin = new Padding(3, 10, 3, 12);
+            layout.Controls.Add(info, 0, 2);
+            layout.SetColumnSpan(info, 2);
 
             FlowLayoutPanel buttons = new FlowLayoutPanel();
-            buttons.Dock = DockStyle.Fill;
+            buttons.AutoSize = true;
             buttons.FlowDirection = FlowDirection.RightToLeft;
-            buttons.Padding = new Padding(0, 8, 0, 0);
-
-            Button applyButton = CreateActionButton("Сохранить область", true);
-            applyButton.Click += OnApply;
-            buttons.Controls.Add(applyButton);
-            Button cancelButton = CreateActionButton("Отмена", false);
+            buttons.Dock = DockStyle.Fill;
+            Button cancelButton = new Button();
+            cancelButton.Text = "Zrušiť";
+            cancelButton.AutoSize = true;
             cancelButton.DialogResult = DialogResult.Cancel;
             buttons.Controls.Add(cancelButton);
-            Label keyboardHint = CreateLabel("Пробел — сменить грань · стрелки — точная настройка",
-                8, FontStyle.Regular, SafeScreenTheme.Muted);
-            keyboardHint.AutoSize = true;
-            keyboardHint.Margin = new Padding(0, 8, 18, 0);
-            buttons.Controls.Add(keyboardHint);
-            layout.Controls.Add(buttons, 0, 6);
+            Button trialButton = new Button();
+            trialButton.Text = "Vyskúšať (" + SafeScreenSettings.TrialSeconds + " s)";
+            trialButton.AutoSize = true;
+            trialButton.Click += OnTrial;
+            buttons.Controls.Add(trialButton);
+            layout.Controls.Add(buttons, 0, 3);
+            layout.SetColumnSpan(buttons, 2);
 
-            AcceptButton = applyButton;
+            AcceptButton = trialButton;
             CancelButton = cancelButton;
-            Shown += OnShown;
-            UpdatePreview();
-            UpdateEdgeButtons();
+
+            int selected = MonitorIdentity.FindMatch(current.Monitor, state.Monitors);
+            int index;
+            for (index = 0; index < state.Paths.Length; index++)
+            {
+                Choice choice = new Choice();
+                choice.Monitor = state.Monitors[index];
+                choice.Bounds = DisplayConfig.Bounds(state, index);
+                choice.Signal = DisplayConfig.SignalSize(state, index);
+                monitorInput.Items.Add(choice);
+                if (selected < 0 &&
+                    choice.Monitor.Name.IndexOf("AOC", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    selected = index;
+                }
+            }
+
+            monitorInput.SelectedIndexChanged += delegate { UpdateStripLimit(); };
+            monitorInput.SelectedIndex = Math.Max(0, selected);
+            stripInput.Value = Math.Max(stripInput.Minimum, Math.Min(stripInput.Maximum, current.Bottom));
         }
 
         internal GuardSettings SelectedSettings { get; private set; }
 
-        private static Label CreateLabel(string text, float size, FontStyle style, Color color)
+        private static Label CreateLabel(string text)
         {
             Label label = new Label();
             label.Text = text;
-            label.Font = new Font(SystemFonts.MessageBoxFont.FontFamily, size, style);
-            label.ForeColor = color;
-            label.BackColor = Color.Transparent;
-            label.TextAlign = ContentAlignment.MiddleLeft;
+            label.AutoSize = true;
+            label.Anchor = AnchorStyles.Left;
+            label.Margin = new Padding(3, 6, 12, 6);
             return label;
         }
 
-        private Button CreateEdgeButton(string text, PickerEdge edge)
+        private void UpdateStripLimit()
         {
-            Button button = new Button();
-            button.Text = text;
-            button.AutoSize = true;
-            button.Height = 30;
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 1;
-            button.Margin = new Padding(0, 0, 8, 0);
-            button.Cursor = Cursors.Hand;
-            button.Tag = edge;
-            button.Click += OnEdgeButtonClick;
-            return button;
+            Choice choice = monitorInput.SelectedItem as Choice;
+            int limit = choice == null
+                ? 0
+                : choice.Signal.Height - SafeScreenSettings.MinimumVisibleHeight;
+            stripInput.Maximum = Math.Max(1, limit);
         }
 
-        private static Button CreateActionButton(string text, bool primary)
+        private void OnTrial(object sender, EventArgs eventArgs)
         {
-            Button button = new Button();
-            button.Text = text;
-            button.AutoSize = true;
-            button.Height = 34;
-            button.Padding = new Padding(12, 0, 12, 0);
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 1;
-            button.Cursor = Cursors.Hand;
-            if (primary)
+            Choice choice = monitorInput.SelectedItem as Choice;
+            if (choice == null)
             {
-                button.BackColor = SafeScreenTheme.Cyan;
-                button.ForeColor = SafeScreenTheme.Canvas;
-                button.FlatAppearance.BorderColor = SafeScreenTheme.CyanBright;
+                return;
             }
-            else
+
+            GuardSettings selected = current.Clone();
+            selected.Enabled = true;
+            selected.Monitor = choice.Monitor;
+            selected.Bottom = (int)stripInput.Value;
+
+            string failure = DisplayConfig.Apply(selected.Monitor, selected.Bottom);
+            if (failure != null)
             {
-                button.BackColor = SafeScreenTheme.PanelRaised;
-                button.ForeColor = SafeScreenTheme.Text;
-                button.FlatAppearance.BorderColor = SafeScreenTheme.Border;
+                DialogResult fallback = MessageBox.Show(
+                    this,
+                    "Obraz zostal nezmenený.\n\n" + failure + "\n\n" +
+                    "Chcete aspoň rezervovať pás pre okná (náhradný režim AppBar)? " +
+                    "Panel úloh pritom zostane na spodku obrazovky.",
+                    "SafeScreen – zmenšenie nie je podporované",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (fallback == DialogResult.Yes)
+                {
+                    selected.Confirmed = false;
+                    selected.WindowsOnly = true;
+                    SelectedSettings = selected;
+                    DialogResult = DialogResult.OK;
+                }
+
+                return;
             }
-            return button;
-        }
 
-        private void OnShown(object sender, EventArgs eventArgs)
-        {
-            Rectangle work = Screen.PrimaryScreen.WorkingArea;
-            Location = new Point(
-                Math.Max(work.Left, work.Right - Width - 24),
-                Math.Max(work.Top, work.Top + 18));
-            picker.Focus();
-        }
-
-        private void OnPickerChanged(object sender, EventArgs eventArgs)
-        {
-            UpdatePreview();
-            UpdateEdgeButtons();
-        }
-
-        private void OnEdgeButtonClick(object sender, EventArgs eventArgs)
-        {
-            Button button = sender as Button;
-            if (button != null && button.Tag is PickerEdge)
+            bool keep;
+            using (TrialForm trial = new TrialForm(choice.Bounds))
             {
-                picker.ActiveEdge = (PickerEdge)button.Tag;
-                UpdateEdgeButtons();
+                keep = trial.ShowDialog(this) == DialogResult.OK;
             }
-        }
 
-        private void UpdatePreview()
-        {
-            Rectangle monitor = Screen.PrimaryScreen.Bounds;
-            areaLabel.Text = string.Format("Рабочая область  {0} × {1} px",
-                monitor.Width - picker.LeftMargin,
-                monitor.Height - picker.TopMargin - picker.BottomMargin);
-            marginsLabel.Text = string.Format("Слева {0}  ·  Сверху {1}  ·  Снизу {2}",
-                picker.LeftMargin, picker.TopMargin, picker.BottomMargin);
-        }
+            if (!keep)
+            {
+                DisplayConfig.Restore();
+                return;
+            }
 
-        private void UpdateEdgeButtons()
-        {
-            StyleEdgeButton(leftEdgeButton, picker.ActiveEdge == PickerEdge.Left);
-            StyleEdgeButton(topEdgeButton, picker.ActiveEdge == PickerEdge.Top);
-            StyleEdgeButton(bottomEdgeButton, picker.ActiveEdge == PickerEdge.Bottom);
-        }
-
-        private static void StyleEdgeButton(Button button, bool active)
-        {
-            button.BackColor = active ? SafeScreenTheme.CyanDeep : SafeScreenTheme.PanelRaised;
-            button.ForeColor = active ? SafeScreenTheme.CyanBright : SafeScreenTheme.Muted;
-            button.FlatAppearance.BorderColor = active ? SafeScreenTheme.Cyan :
-                SafeScreenTheme.Border;
-        }
-
-        private void OnApply(object sender, EventArgs eventArgs)
-        {
-            SelectedSettings = new GuardSettings(
-                enabledInput.Checked,
-                picker.LeftMargin,
-                picker.TopMargin,
-                picker.BottomMargin);
+            selected.Confirmed = true;
+            SelectedSettings = selected;
             DialogResult = DialogResult.OK;
-            Close();
         }
     }
 
-    internal enum AppBarEdge : uint
+    // Potvrdenie skúšky. Bez kliknutia na „Ponechať“ sa po uplynutí času obraz vráti späť.
+    internal sealed class TrialForm : Form
     {
-        Left = 0,
-        Top = 1,
-        Right = 2,
-        Bottom = 3
+        private readonly System.Windows.Forms.Timer timer;
+        private readonly Label countdown;
+        private int remaining = SafeScreenSettings.TrialSeconds;
+
+        internal TrialForm(Rectangle monitor)
+        {
+            Text = "SafeScreen – skúška";
+            Font = SystemFonts.MessageBoxFont;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            ControlBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Padding = new Padding(14);
+
+            FlowLayoutPanel layout = new FlowLayoutPanel();
+            layout.AutoSize = true;
+            layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            layout.FlowDirection = FlowDirection.TopDown;
+            layout.WrapContents = false;
+            Controls.Add(layout);
+
+            Label question = new Label();
+            question.AutoSize = true;
+            question.MaximumSize = new Size(460, 0);
+            question.Margin = new Padding(3, 3, 3, 10);
+            question.Text =
+                "Je celá plocha vrátane panela úloh viditeľná nad poškodeným pásom " +
+                "a hore nič nechýba?";
+            layout.Controls.Add(question);
+
+            countdown = new Label();
+            countdown.AutoSize = true;
+            countdown.Margin = new Padding(3, 3, 3, 10);
+            layout.Controls.Add(countdown);
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.AutoSize = true;
+            Button revertButton = new Button();
+            revertButton.Text = "Vrátiť späť";
+            revertButton.AutoSize = true;
+            revertButton.DialogResult = DialogResult.Cancel;
+            buttons.Controls.Add(revertButton);
+            Button keepButton = new Button();
+            keepButton.Text = "Ponechať";
+            keepButton.AutoSize = true;
+            keepButton.DialogResult = DialogResult.OK;
+            buttons.Controls.Add(keepButton);
+            layout.Controls.Add(buttons);
+
+            // Enter ani Esc nesmú skúšku potvrdiť omylom: predvolené je vrátenie.
+            AcceptButton = revertButton;
+            CancelButton = revertButton;
+
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 1000;
+            timer.Tick += OnTick;
+            Shown += delegate
+            {
+                // Hore v strede skúšaného monitora, teda určite v zdravej časti.
+                Location = new Point(
+                    monitor.Left + Math.Max(0, (monitor.Width - Width) / 2),
+                    monitor.Top + 60);
+                revertButton.Focus();
+                timer.Start();
+            };
+            UpdateCountdown();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs eventArgs)
+        {
+            timer.Dispose();
+            base.OnFormClosed(eventArgs);
+        }
+
+        private void OnTick(object sender, EventArgs eventArgs)
+        {
+            remaining--;
+            if (remaining <= 0)
+            {
+                timer.Stop();
+                DialogResult = DialogResult.Cancel;
+                return;
+            }
+
+            UpdateCountdown();
+        }
+
+        private void UpdateCountdown()
+        {
+            countdown.Text = "Automatický návrat o " + remaining + " s.";
+        }
     }
 
+    internal sealed class DisplayState
+    {
+        internal DisplayConfig.PathInfo[] Paths;
+        internal DisplayConfig.ModeInfo[] Modes;
+        // Rovnaké poradie ako Paths.
+        internal List<MonitorIdentity> Monitors = new List<MonitorIdentity>();
+    }
+
+    // Zmenšenie výstupu cez Windows CCD (QueryDisplayConfig / SetDisplayConfig, virtuálne režimy):
+    // plocha dostane výšku o pás menšiu a „desktop image region“ ju umiestni na vrch nezmeneného
+    // signálu monitora. Či to ovládač grafiky naozaj podporuje, sa overuje pri každom použití:
+    // príznak cesty, SDC_VALIDATE a kontrola výsledku po aplikovaní. Nič sa neukladá do databázy
+    // Windows, takže reštart alebo odhlásenie vždy vráti pôvodný obraz.
+    internal static class DisplayConfig
+    {
+        private const uint QueryOnlyActivePaths = 0x00000002;
+        private const uint QueryVirtualModeAware = 0x00000010;
+
+        private const uint SetUseDatabaseCurrent = 0x0000000F;
+        private const uint SetUseSuppliedDisplayConfig = 0x00000020;
+        private const uint SetValidate = 0x00000040;
+        private const uint SetApply = 0x00000080;
+        private const uint SetVirtualModeAware = 0x00008000;
+
+        internal const uint PathActive = 0x00000001;
+        internal const uint PathSupportVirtualMode = 0x00000008;
+
+        internal const uint ModeTypeSource = 1;
+        internal const uint ModeTypeTarget = 2;
+        internal const uint ModeTypeDesktopImage = 3;
+
+        private const uint RotationIdentity = 1;
+        private const uint ScalingIdentity = 1;
+        private const uint DeviceInfoGetTargetName = 2;
+        private const uint TargetNameEdidIdsValid = 0x00000004;
+        private const int ErrorInsufficientBuffer = 122;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Luid
+        {
+            internal uint LowPart;
+            internal int HighPart;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathSourceInfo
+        {
+            internal Luid adapterId;
+            internal uint id;
+            // Virtuálne režimy: dolných 16 bitov cloneGroupId, horných 16 bitov index režimu zdroja.
+            internal uint modeInfoIdx;
+            internal uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathTargetInfo
+        {
+            internal Luid adapterId;
+            internal uint id;
+            // Virtuálne režimy: dolných 16 bitov index desktop image, horných 16 bitov index režimu cieľa.
+            internal uint modeInfoIdx;
+            internal uint outputTechnology;
+            internal uint rotation;
+            internal uint scaling;
+            internal uint refreshRateNumerator;
+            internal uint refreshRateDenominator;
+            internal uint scanLineOrdering;
+            internal int targetAvailable;
+            internal uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathInfo
+        {
+            internal PathSourceInfo sourceInfo;
+            internal PathTargetInfo targetInfo;
+            internal uint flags;
+        }
+
+        // DISPLAYCONFIG_MODE_INFO: hlavička a 48-bajtová únia (zdroj / cieľ / desktop image).
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        internal struct ModeInfo
+        {
+            [FieldOffset(0)] internal uint infoType;
+            [FieldOffset(4)] internal uint id;
+            [FieldOffset(8)] internal Luid adapterId;
+
+            // DISPLAYCONFIG_SOURCE_MODE
+            [FieldOffset(16)] internal uint sourceWidth;
+            [FieldOffset(20)] internal uint sourceHeight;
+            [FieldOffset(28)] internal int sourceX;
+            [FieldOffset(32)] internal int sourceY;
+
+            // DISPLAYCONFIG_TARGET_MODE: activeSize vo videosignáli
+            [FieldOffset(40)] internal uint targetActiveWidth;
+            [FieldOffset(44)] internal uint targetActiveHeight;
+
+            // DISPLAYCONFIG_DESKTOP_IMAGE_INFO
+            [FieldOffset(16)] internal int pathSourceWidth;
+            [FieldOffset(20)] internal int pathSourceHeight;
+            [FieldOffset(24)] internal NativeMethods.Rect imageRegion;
+            [FieldOffset(40)] internal NativeMethods.Rect imageClip;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct DeviceInfoHeader
+        {
+            internal uint type;
+            internal uint size;
+            internal Luid adapterId;
+            internal uint id;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct TargetDeviceName
+        {
+            internal DeviceInfoHeader header;
+            internal uint flags;
+            internal uint outputTechnology;
+            internal ushort edidManufactureId;
+            internal ushort edidProductCodeId;
+            internal uint connectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+            internal string monitorFriendlyDeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            internal string monitorDevicePath;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetDisplayConfigBufferSizes(
+            uint flags,
+            out uint pathCount,
+            out uint modeCount);
+
+        [DllImport("user32.dll")]
+        private static extern int QueryDisplayConfig(
+            uint flags,
+            ref uint pathCount,
+            [In, Out] PathInfo[] paths,
+            ref uint modeCount,
+            [In, Out] ModeInfo[] modes,
+            IntPtr currentTopologyId);
+
+        [DllImport("user32.dll")]
+        private static extern int SetDisplayConfig(
+            uint pathCount,
+            [In] PathInfo[] paths,
+            uint modeCount,
+            [In] ModeInfo[] modes,
+            uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref TargetDeviceName request);
+
+        internal static DisplayState Query()
+        {
+            try
+            {
+                const uint flags = QueryOnlyActivePaths | QueryVirtualModeAware;
+                int attempt;
+                for (attempt = 0; attempt < 4; attempt++)
+                {
+                    uint pathCount;
+                    uint modeCount;
+                    int code = GetDisplayConfigBufferSizes(flags, out pathCount, out modeCount);
+                    if (code != 0)
+                    {
+                        SafeScreenLog.Write("GetDisplayConfigBufferSizes zlyhalo, kód " + code + ".");
+                        return null;
+                    }
+
+                    DisplayState state = new DisplayState();
+                    state.Paths = new PathInfo[pathCount];
+                    state.Modes = new ModeInfo[modeCount];
+                    code = QueryDisplayConfig(
+                        flags,
+                        ref pathCount,
+                        state.Paths,
+                        ref modeCount,
+                        state.Modes,
+                        IntPtr.Zero);
+                    if (code == ErrorInsufficientBuffer)
+                    {
+                        continue;
+                    }
+
+                    if (code != 0)
+                    {
+                        SafeScreenLog.Write("QueryDisplayConfig zlyhalo, kód " + code + ".");
+                        return null;
+                    }
+
+                    Array.Resize(ref state.Paths, (int)pathCount);
+                    Array.Resize(ref state.Modes, (int)modeCount);
+                    int index;
+                    for (index = 0; index < state.Paths.Length; index++)
+                    {
+                        state.Monitors.Add(ReadIdentity(state.Paths[index]));
+                    }
+
+                    return state;
+                }
+            }
+            catch (Exception exception)
+            {
+                SafeScreenLog.Write("Čítanie konfigurácie displejov zlyhalo: " + exception.Message);
+            }
+
+            return null;
+        }
+
+        // Vráti null pri úspechu, inak dôvod po slovensky. Pri neúspechu zostáva obraz nezmenený.
+        internal static string Apply(MonitorIdentity monitor, int strip)
+        {
+            try
+            {
+                DisplayState state = Query();
+                if (state == null)
+                {
+                    return "Windows nevrátil konfiguráciu displejov.";
+                }
+
+                int index = MonitorIdentity.FindMatch(monitor, state.Monitors);
+                if (index < 0)
+                {
+                    return "Vybraný monitor nie je pripojený.";
+                }
+
+                SafeScreenLog.Write("Pred zmenou: " + Describe(state, index));
+                string failure = Shrink(ref state.Paths, ref state.Modes, index, strip);
+                if (failure != null)
+                {
+                    SafeScreenLog.Write("Zmenšenie zamietnuté: " + failure);
+                    return failure;
+                }
+
+                const uint flags = SetUseSuppliedDisplayConfig | SetVirtualModeAware;
+                int code = SetDisplayConfig(
+                    (uint)state.Paths.Length,
+                    state.Paths,
+                    (uint)state.Modes.Length,
+                    state.Modes,
+                    flags | SetValidate);
+                if (code != 0)
+                {
+                    SafeScreenLog.Write("SDC_VALIDATE odmietol zmenšený režim, kód " + code + ".");
+                    return "Windows a ovládač grafiky nepodporujú asymetrické zmenšenie výstupu " +
+                        "na tomto monitore (overenie zlyhalo, kód " + code + ").";
+                }
+
+                code = SetDisplayConfig(
+                    (uint)state.Paths.Length,
+                    state.Paths,
+                    (uint)state.Modes.Length,
+                    state.Modes,
+                    flags | SetApply);
+                DisplayState after = Query();
+                int afterIndex = after == null ? -1 : MonitorIdentity.FindMatch(monitor, after.Monitors);
+                SafeScreenLog.Write(
+                    "Po zmene (kód " + code + "): " +
+                    (afterIndex < 0 ? "monitor sa nenašiel" : Describe(after, afterIndex)));
+                if (code == 0 && afterIndex >= 0 && IsShrunk(after, afterIndex, strip))
+                {
+                    return null;
+                }
+
+                Restore();
+                return code != 0
+                    ? "Ovládač grafiky zmenšený režim neprijal (kód " + code + ")."
+                    : "Ovládač grafiky režim prijal, ale obraz neumiestnil nad pás podľa požiadavky.";
+            }
+            catch (Exception exception)
+            {
+                SafeScreenLog.Write("Zmenšenie zlyhalo: " + exception);
+                return "Zmenšenie zlyhalo: " + exception.Message;
+            }
+        }
+
+        // Vráti poslednú konfiguráciu uloženú vo Windows pre pripojené monitory.
+        // Zmenšenie sa tam nikdy neukladá, takže toto je vždy pôvodný obraz.
+        internal static void Restore()
+        {
+            try
+            {
+                int code = SetDisplayConfig(0, null, 0, null, SetApply | SetUseDatabaseCurrent);
+                SafeScreenLog.Write("Pôvodný obraz obnovený, kód " + code + ".");
+            }
+            catch (Exception exception)
+            {
+                SafeScreenLog.Write("Obnovenie pôvodného obrazu zlyhalo: " + exception.Message);
+            }
+        }
+
+        // Upraví polia tak, aby cesta index mala plochu nižšiu o strip a zarovnanú nahor.
+        // Ostatné cesty a režimy sa nemenia. Vráti null, alebo dôvod, prečo to nejde.
+        internal static string Shrink(ref PathInfo[] paths, ref ModeInfo[] modes, int index, int strip)
+        {
+            PathInfo path = paths[index];
+            if ((path.flags & PathSupportVirtualMode) == 0)
+            {
+                return "Ovládač grafiky na tomto výstupe nepodporuje virtuálne režimy Windows, " +
+                    "takže obraz sa nedá asymetricky zmenšiť.";
+            }
+
+            if (path.targetInfo.rotation != RotationIdentity)
+            {
+                // ponytail: len neotočený monitor; pre otočený treba prepočítať pás na inú hranu.
+                return "Monitor je otočený. Zmenšenie je podporované len bez otočenia.";
+            }
+
+            int other;
+            for (other = 0; other < paths.Length; other++)
+            {
+                if (other != index &&
+                    paths[other].sourceInfo.id == path.sourceInfo.id &&
+                    paths[other].sourceInfo.adapterId.LowPart == path.sourceInfo.adapterId.LowPart &&
+                    paths[other].sourceInfo.adapterId.HighPart == path.sourceInfo.adapterId.HighPart)
+                {
+                    return "Monitor duplikuje obraz iného monitora. Zmenšenie by zasiahlo aj ten druhý.";
+                }
+            }
+
+            int source = SourceIndex(path, modes);
+            int target = TargetIndex(path, modes);
+            if (source < 0 || target < 0)
+            {
+                return "Windows nevrátil aktuálny režim monitora.";
+            }
+
+            int width = (int)modes[target].targetActiveWidth;
+            int height = (int)modes[target].targetActiveHeight;
+            int visible = height - strip;
+            if (strip < 1 || visible < SafeScreenSettings.MinimumVisibleHeight)
+            {
+                return "Výška pásu musí byť 1 až " +
+                    Math.Max(1, height - SafeScreenSettings.MinimumVisibleHeight) + " px.";
+            }
+
+            int desktop = DesktopIndex(path, modes);
+            if (desktop < 0)
+            {
+                Array.Resize(ref modes, modes.Length + 1);
+                desktop = modes.Length - 1;
+                modes[desktop].infoType = ModeTypeDesktopImage;
+                modes[desktop].id = path.targetInfo.id;
+                modes[desktop].adapterId = path.targetInfo.adapterId;
+                paths[index].targetInfo.modeInfoIdx = ((uint)target << 16) | (uint)desktop;
+            }
+
+            modes[source].sourceWidth = (uint)width;
+            modes[source].sourceHeight = (uint)visible;
+            modes[desktop].pathSourceWidth = width;
+            modes[desktop].pathSourceHeight = height;
+            modes[desktop].imageRegion = MakeRect(width, visible);
+            modes[desktop].imageClip = MakeRect(width, visible);
+            paths[index].targetInfo.scaling = ScalingIdentity;
+            return null;
+        }
+
+        internal static bool IsShrunk(DisplayState state, int index, int strip)
+        {
+            int source = SourceIndex(state.Paths[index], state.Modes);
+            int target = TargetIndex(state.Paths[index], state.Modes);
+            if (source < 0 || target < 0 || !LooksShrunk(state, index))
+            {
+                return false;
+            }
+
+            ModeInfo desktop = state.Modes[DesktopIndex(state.Paths[index], state.Modes)];
+            int width = (int)state.Modes[target].targetActiveWidth;
+            int height = (int)state.Modes[target].targetActiveHeight;
+            return
+                state.Modes[source].sourceWidth == width &&
+                state.Modes[source].sourceHeight == height - strip &&
+                desktop.pathSourceWidth == width &&
+                desktop.pathSourceHeight == height &&
+                desktop.imageRegion.Bottom == height - strip;
+        }
+
+        // Plocha je zarovnaná nahor a nesiaha po spodok signálu. Windows sám takto
+        // nezarovnáva (centruje), takže to je stopa po zmenšení týmto programom.
+        internal static bool LooksShrunk(DisplayState state, int index)
+        {
+            int desktopIndex = DesktopIndex(state.Paths[index], state.Modes);
+            if (desktopIndex < 0)
+            {
+                return false;
+            }
+
+            ModeInfo desktop = state.Modes[desktopIndex];
+            return
+                desktop.imageRegion.Left == 0 &&
+                desktop.imageRegion.Top == 0 &&
+                desktop.imageRegion.Right == desktop.pathSourceWidth &&
+                desktop.imageRegion.Bottom < desktop.pathSourceHeight;
+        }
+
+        internal static bool AnyLooksShrunk(DisplayState state)
+        {
+            int index;
+            for (index = 0; index < state.Paths.Length; index++)
+            {
+                if (LooksShrunk(state, index))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Obdĺžnik monitora na virtuálnej ploche (fyzické pixely).
+        internal static Rectangle Bounds(DisplayState state, int index)
+        {
+            int source = SourceIndex(state.Paths[index], state.Modes);
+            if (source < 0)
+            {
+                return Rectangle.Empty;
+            }
+
+            ModeInfo mode = state.Modes[source];
+            return new Rectangle(
+                mode.sourceX,
+                mode.sourceY,
+                (int)mode.sourceWidth,
+                (int)mode.sourceHeight);
+        }
+
+        // Rozlíšenie signálu, ktorý monitor dostáva; zmenšením sa nemení.
+        internal static Size SignalSize(DisplayState state, int index)
+        {
+            int target = TargetIndex(state.Paths[index], state.Modes);
+            return target < 0
+                ? Bounds(state, index).Size
+                : new Size(
+                    (int)state.Modes[target].targetActiveWidth,
+                    (int)state.Modes[target].targetActiveHeight);
+        }
+
+        private static string Describe(DisplayState state, int index)
+        {
+            PathInfo path = state.Paths[index];
+            int desktopIndex = DesktopIndex(path, state.Modes);
+            string image = "bez desktop image";
+            if (desktopIndex >= 0)
+            {
+                ModeInfo desktop = state.Modes[desktopIndex];
+                image = string.Format(
+                    "povrch {0}x{1}, oblasť {2},{3}-{4},{5}",
+                    desktop.pathSourceWidth,
+                    desktop.pathSourceHeight,
+                    desktop.imageRegion.Left,
+                    desktop.imageRegion.Top,
+                    desktop.imageRegion.Right,
+                    desktop.imageRegion.Bottom);
+            }
+
+            return string.Format(
+                "{0}; cesta {1}; príznaky 0x{2:X}; plocha {3}; signál {4}; mierka {5}; {6}",
+                state.Monitors[index].Name,
+                state.Monitors[index].DevicePath,
+                path.flags,
+                Bounds(state, index),
+                SignalSize(state, index),
+                path.targetInfo.scaling,
+                image);
+        }
+
+        private static NativeMethods.Rect MakeRect(int width, int height)
+        {
+            NativeMethods.Rect rect = new NativeMethods.Rect();
+            rect.Right = width;
+            rect.Bottom = height;
+            return rect;
+        }
+
+        private static int SourceIndex(PathInfo path, ModeInfo[] modes)
+        {
+            bool virtualMode = (path.flags & PathSupportVirtualMode) != 0;
+            return CheckedIndex(
+                virtualMode ? path.sourceInfo.modeInfoIdx >> 16 : path.sourceInfo.modeInfoIdx,
+                modes,
+                ModeTypeSource);
+        }
+
+        private static int TargetIndex(PathInfo path, ModeInfo[] modes)
+        {
+            bool virtualMode = (path.flags & PathSupportVirtualMode) != 0;
+            return CheckedIndex(
+                virtualMode ? path.targetInfo.modeInfoIdx >> 16 : path.targetInfo.modeInfoIdx,
+                modes,
+                ModeTypeTarget);
+        }
+
+        private static int DesktopIndex(PathInfo path, ModeInfo[] modes)
+        {
+            bool virtualMode = (path.flags & PathSupportVirtualMode) != 0;
+            return virtualMode
+                ? CheckedIndex(path.targetInfo.modeInfoIdx & 0xFFFF, modes, ModeTypeDesktopImage)
+                : -1;
+        }
+
+        // Neplatné indexy (0xFFFF, 0xFFFFFFFF) aj nesprávny typ záznamu dávajú -1.
+        private static int CheckedIndex(uint index, ModeInfo[] modes, uint expectedType)
+        {
+            return index < modes.Length && modes[index].infoType == expectedType ? (int)index : -1;
+        }
+
+        private static MonitorIdentity ReadIdentity(PathInfo path)
+        {
+            MonitorIdentity identity = new MonitorIdentity();
+            TargetDeviceName name = new TargetDeviceName();
+            name.header.type = DeviceInfoGetTargetName;
+            name.header.size = (uint)Marshal.SizeOf(typeof(TargetDeviceName));
+            name.header.adapterId = path.targetInfo.adapterId;
+            name.header.id = path.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(ref name) == 0)
+            {
+                identity.DevicePath = name.monitorDevicePath ?? "";
+                identity.Name = name.monitorFriendlyDeviceName ?? "";
+                identity.EdidValid = (name.flags & TargetNameEdidIdsValid) != 0;
+                identity.Manufacturer = name.edidManufactureId;
+                identity.Product = name.edidProductCodeId;
+                identity.Serial = ReadEdidSerial(identity.DevicePath);
+            }
+
+            // Cesta má tvar \\?\DISPLAY#AOC2401#5&1a2b3c&0&UID4352#{guid}; druhá časť je model z EDID.
+            string[] parts = identity.DevicePath.Split('#');
+            if (identity.Name.Length == 0)
+            {
+                identity.Name = parts.Length > 1 ? parts[1] : "Monitor";
+            }
+            else if (parts.Length > 1 &&
+                identity.Name.IndexOf(parts[1], StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                identity.Name += " (" + parts[1] + ")";
+            }
+
+            return identity;
+        }
+
+        // Sériové číslo z EDID (bajty 12–15), ktoré Windows drží v registri pri zariadení.
+        private static long ReadEdidSerial(string devicePath)
+        {
+            try
+            {
+                string[] parts = devicePath.Split('#');
+                if (parts.Length < 3)
+                {
+                    return 0;
+                }
+
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Enum\DISPLAY\" + parts[1] + @"\" + parts[2] +
+                    @"\Device Parameters"))
+                {
+                    byte[] edid = key == null ? null : key.GetValue("EDID") as byte[];
+                    return edid == null || edid.Length < 16 ? 0 : BitConverter.ToUInt32(edid, 12);
+                }
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+    }
+
+    // Náhradný režim: priehľadný AppBar na spodku vybraného monitora. Posúva len okná.
     internal sealed class EdgeBar : Form
     {
         private const int WindowStyleExToolWindow = 0x00000080;
@@ -2152,24 +1660,13 @@ namespace Awake.SafeScreen
 
         private readonly uint callbackMessage;
         private readonly uint taskbarCreatedMessage;
-        private readonly Action positionRequested;
-        private readonly Action reRegisterRequested;
-        private bool registered;
+        private readonly Action changed;
 
-        internal EdgeBar(
-            AppBarEdge edge,
-            int thickness,
-            uint callbackMessage,
-            uint taskbarCreatedMessage,
-            Action positionRequested,
-            Action reRegisterRequested)
+        internal EdgeBar(uint callbackMessage, uint taskbarCreatedMessage, Action changed)
         {
-            Edge = edge;
-            Thickness = thickness;
             this.callbackMessage = callbackMessage;
             this.taskbarCreatedMessage = taskbarCreatedMessage;
-            this.positionRequested = positionRequested;
-            this.reRegisterRequested = reRegisterRequested;
+            this.changed = changed;
 
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.Black;
@@ -2180,22 +1677,16 @@ namespace Awake.SafeScreen
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
-            Text = "AWAKE SafeScreen " + edge;
+            Text = "AWAKE SafeScreen";
         }
 
-        internal AppBarEdge Edge { get; private set; }
+        internal int Thickness { get; set; }
 
-        internal int Thickness { get; private set; }
+        internal bool Registered { get; set; }
 
-        internal void SetThickness(int thickness)
+        internal uint CallbackMessage
         {
-            Thickness = Math.Max(0, thickness);
-        }
-
-        internal bool Registered
-        {
-            get { return registered; }
-            set { registered = value; }
+            get { return callbackMessage; }
         }
 
         protected override bool ShowWithoutActivation
@@ -2211,21 +1702,6 @@ namespace Awake.SafeScreen
                 parameters.ExStyle |= WindowStyleExToolWindow | WindowStyleExNoActivate;
                 return parameters;
             }
-        }
-
-        internal void RegisterAppBar()
-        {
-            NativeMethods.RegisterAppBar(this, callbackMessage);
-        }
-
-        internal void UnregisterAppBar()
-        {
-            NativeMethods.UnregisterAppBar(this);
-        }
-
-        internal void PositionAppBar()
-        {
-            NativeMethods.PositionAppBar(this, callbackMessage);
         }
 
         internal void ApplyBounds(Rectangle rectangle)
@@ -2244,19 +1720,15 @@ namespace Awake.SafeScreen
         {
             if ((uint)message.Msg == callbackMessage)
             {
-                int notification = message.WParam.ToInt32();
-                if (notification == NativeMethods.AppBarNotificationPositionChanged ||
-                    notification == NativeMethods.AppBarNotificationStateChanged)
-                {
-                    positionRequested();
-                }
-
+                changed();
                 return;
             }
 
             if ((uint)message.Msg == taskbarCreatedMessage)
             {
-                reRegisterRequested();
+                // Explorer sa reštartoval a registráciu AppBaru zabudol.
+                Registered = false;
+                changed();
                 return;
             }
 
@@ -2270,144 +1742,17 @@ namespace Awake.SafeScreen
         }
     }
 
-    internal static class DisplayMode
-    {
-        internal static void TryPersistKnownPanelMode()
-        {
-            try
-            {
-                Screen[] screens = Screen.AllScreens;
-                if (screens.Length != 1)
-                {
-                    SafeScreenLog.Write("Display mode unchanged: more than one monitor is active.");
-                    return;
-                }
-
-                string deviceName = screens[0].DeviceName;
-                if (!string.Equals(deviceName, @"\\.\DISPLAY1", StringComparison.OrdinalIgnoreCase))
-                {
-                    SafeScreenLog.Write("Display mode unchanged: the known internal panel is not DISPLAY1.");
-                    return;
-                }
-
-                NativeMethods.DevMode current = NativeMethods.CreateDevMode();
-                if (!NativeMethods.EnumDisplaySettings(
-                    deviceName,
-                    NativeMethods.EnumCurrentSettings,
-                    ref current))
-                {
-                    SafeScreenLog.Write("Display mode unchanged: current mode could not be read.");
-                    return;
-                }
-
-                bool knownCurrent =
-                    (current.dmPelsWidth == SafeScreenSettings.PanelWidth &&
-                     current.dmPelsHeight == SafeScreenSettings.PanelHeight) ||
-                    (current.dmPelsWidth == SafeScreenSettings.ReducedWidth &&
-                     current.dmPelsHeight == SafeScreenSettings.ReducedHeight);
-                if (!knownCurrent)
-                {
-                    SafeScreenLog.Write(
-                        "Display mode unchanged: unexpected mode " +
-                        current.dmPelsWidth + "x" + current.dmPelsHeight + ".");
-                    return;
-                }
-
-                NativeMethods.DevMode selected = current;
-                if (current.dmPelsWidth != SafeScreenSettings.PanelWidth ||
-                    current.dmPelsHeight != SafeScreenSettings.PanelHeight)
-                {
-                    bool found = false;
-                    int modeIndex = 0;
-                    NativeMethods.DevMode candidate;
-                    while (true)
-                    {
-                        candidate = NativeMethods.CreateDevMode();
-                        if (!NativeMethods.EnumDisplaySettings(deviceName, modeIndex, ref candidate))
-                        {
-                            break;
-                        }
-
-                        if (candidate.dmPelsWidth == SafeScreenSettings.PanelWidth &&
-                            candidate.dmPelsHeight == SafeScreenSettings.PanelHeight &&
-                            (!found || candidate.dmDisplayFrequency == current.dmDisplayFrequency))
-                        {
-                            selected = candidate;
-                            found = true;
-                            if (candidate.dmDisplayFrequency == current.dmDisplayFrequency)
-                            {
-                                break;
-                            }
-                        }
-
-                        modeIndex++;
-                    }
-
-                    if (!found)
-                    {
-                        SafeScreenLog.Write("Display mode unchanged: 1920x1200 is not available.");
-                        return;
-                    }
-                }
-
-                selected.dmFields =
-                    NativeMethods.DisplayModeBitsPerPixel |
-                    NativeMethods.DisplayModePelsWidth |
-                    NativeMethods.DisplayModePelsHeight |
-                    NativeMethods.DisplayModeFrequency;
-
-                int testResult = NativeMethods.ChangeDisplaySettingsEx(
-                    deviceName,
-                    ref selected,
-                    IntPtr.Zero,
-                    NativeMethods.ChangeDisplaySettingsTest,
-                    IntPtr.Zero);
-                if (testResult != NativeMethods.DisplayChangeSuccessful)
-                {
-                    SafeScreenLog.Write("Display mode test failed with code " + testResult + ".");
-                    return;
-                }
-
-                int applyResult = NativeMethods.ChangeDisplaySettingsEx(
-                    deviceName,
-                    ref selected,
-                    IntPtr.Zero,
-                    NativeMethods.ChangeDisplaySettingsUpdateRegistry,
-                    IntPtr.Zero);
-                SafeScreenLog.Write(
-                    "Display mode persistence result " + applyResult +
-                    " for " + selected.dmPelsWidth + "x" + selected.dmPelsHeight + ".");
-            }
-            catch (Exception exception)
-            {
-                SafeScreenLog.Write("Display mode persistence skipped: " + exception.Message);
-            }
-        }
-    }
-
     internal static class NativeMethods
     {
-        internal const uint AppBarMessageNew = 0x00000000;
-        internal const uint AppBarMessageRemove = 0x00000001;
-        internal const uint AppBarMessageQueryPosition = 0x00000002;
-        internal const uint AppBarMessageSetPosition = 0x00000003;
-        internal const int AppBarNotificationStateChanged = 0;
-        internal const int AppBarNotificationPositionChanged = 1;
-
-        internal const int EnumCurrentSettings = -1;
-        internal const uint ChangeDisplaySettingsUpdateRegistry = 0x00000001;
-        internal const uint ChangeDisplaySettingsTest = 0x00000002;
-        internal const int DisplayChangeSuccessful = 0;
-        internal const int DisplayModeBitsPerPixel = 0x00040000;
-        internal const int DisplayModePelsWidth = 0x00080000;
-        internal const int DisplayModePelsHeight = 0x00100000;
-        internal const int DisplayModeFrequency = 0x00400000;
+        private const uint AppBarMessageNew = 0x00000000;
+        private const uint AppBarMessageRemove = 0x00000001;
+        private const uint AppBarMessageQueryPosition = 0x00000002;
+        private const uint AppBarMessageSetPosition = 0x00000003;
+        private const uint AppBarEdgeBottom = 3;
 
         internal static readonly IntPtr WindowTopMost = new IntPtr(-1);
         internal const uint SetWindowPosNoActivate = 0x0010;
         internal const uint SetWindowPosShowWindow = 0x0040;
-
-        private const uint SystemParametersGetWorkArea = 0x0030;
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct Rect
@@ -2434,49 +1779,6 @@ namespace Awake.SafeScreen
             internal IntPtr lParam;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct PointLong
-        {
-            internal int x;
-            internal int y;
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        internal struct DevMode
-        {
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-            internal string dmDeviceName;
-            internal short dmSpecVersion;
-            internal short dmDriverVersion;
-            internal short dmSize;
-            internal short dmDriverExtra;
-            internal int dmFields;
-            internal PointLong dmPosition;
-            internal int dmDisplayOrientation;
-            internal int dmDisplayFixedOutput;
-            internal short dmColor;
-            internal short dmDuplex;
-            internal short dmYResolution;
-            internal short dmTTOption;
-            internal short dmCollate;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-            internal string dmFormName;
-            internal short dmLogPixels;
-            internal int dmBitsPerPel;
-            internal int dmPelsWidth;
-            internal int dmPelsHeight;
-            internal int dmDisplayFlags;
-            internal int dmDisplayFrequency;
-            internal int dmICMMethod;
-            internal int dmICMIntent;
-            internal int dmMediaType;
-            internal int dmDitherType;
-            internal int dmReserved1;
-            internal int dmReserved2;
-            internal int dmPanningWidth;
-            internal int dmPanningHeight;
-        }
-
         [DllImport("shell32.dll", SetLastError = true)]
         private static extern UIntPtr SHAppBarMessage(uint message, ref AppBarData data);
 
@@ -2494,37 +1796,7 @@ namespace Awake.SafeScreen
             uint flags);
 
         [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SystemParametersInfo(
-            uint action,
-            uint parameter,
-            ref Rect rectangle,
-            uint flags);
-
-        [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        internal static extern bool EnumDisplaySettings(
-            string deviceName,
-            int modeNumber,
-            ref DevMode devMode);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        internal static extern int ChangeDisplaySettingsEx(
-            string deviceName,
-            ref DevMode devMode,
-            IntPtr window,
-            uint flags,
-            IntPtr parameter);
-
-        internal static DevMode CreateDevMode()
-        {
-            DevMode mode = new DevMode();
-            mode.dmDeviceName = new string('\0', 32);
-            mode.dmFormName = new string('\0', 32);
-            mode.dmSize = (short)Marshal.SizeOf(typeof(DevMode));
-            return mode;
-        }
 
         internal static void TryEnablePerMonitorDpiAwareness()
         {
@@ -2534,100 +1806,280 @@ namespace Awake.SafeScreen
             }
             catch (EntryPointNotFoundException)
             {
-                // Windows 10 and 11 expose this API; the manifest remains the fallback.
-            }
-        }
-
-        internal static void RegisterAppBar(EdgeBar bar, uint callbackMessage)
-        {
-            if (bar.Registered)
-            {
-                return;
-            }
-
-            AppBarData data = CreateAppBarData(bar, callbackMessage);
-            UIntPtr result = SHAppBarMessage(AppBarMessageNew, ref data);
-            bar.Registered = result != UIntPtr.Zero;
-            if (!bar.Registered)
-            {
-                SafeScreenLog.Write("ABM_NEW failed for " + bar.Edge + ".");
+                // Windows 10 a 11 toto API majú; záložným riešením je manifest.
             }
         }
 
         internal static void UnregisterAppBar(EdgeBar bar)
         {
-            if (!bar.Registered || !bar.IsHandleCreated)
+            if (bar.Registered && bar.IsHandleCreated)
             {
-                bar.Registered = false;
-                return;
+                AppBarData data = CreateAppBarData(bar);
+                SHAppBarMessage(AppBarMessageRemove, ref data);
             }
 
-            AppBarData data = CreateAppBarData(bar, 0);
-            SHAppBarMessage(AppBarMessageRemove, ref data);
             bar.Registered = false;
         }
 
-        internal static void PositionAppBar(EdgeBar bar, uint callbackMessage)
+        internal static void PositionAppBar(EdgeBar bar, Rectangle monitor)
         {
+            AppBarData data = CreateAppBarData(bar);
             if (!bar.Registered)
             {
-                RegisterAppBar(bar, callbackMessage);
+                bar.Registered = SHAppBarMessage(AppBarMessageNew, ref data) != UIntPtr.Zero;
+                if (!bar.Registered)
+                {
+                    SafeScreenLog.Write("ABM_NEW zlyhalo.");
+                    return;
+                }
             }
 
-            Rectangle monitor = Screen.PrimaryScreen.Bounds;
-            AppBarData data = CreateAppBarData(bar, callbackMessage);
-            data.uEdge = (uint)bar.Edge;
             data.rc.Left = monitor.Left;
             data.rc.Top = monitor.Top;
             data.rc.Right = monitor.Right;
             data.rc.Bottom = monitor.Bottom;
-
             SHAppBarMessage(AppBarMessageQueryPosition, ref data);
-
-            if (bar.Edge == AppBarEdge.Left)
-            {
-                int desiredRight = monitor.Left + bar.Thickness;
-                data.rc.Right = Math.Max(data.rc.Left + 1, desiredRight);
-            }
-            else if (bar.Edge == AppBarEdge.Top)
-            {
-                int desiredBottom = monitor.Top + bar.Thickness;
-                data.rc.Bottom = Math.Max(data.rc.Top + 1, desiredBottom);
-            }
-            else if (bar.Edge == AppBarEdge.Bottom)
-            {
-                int desiredTop = monitor.Bottom - bar.Thickness;
-                data.rc.Top = Math.Min(data.rc.Bottom - 1, desiredTop);
-            }
-
+            data.rc.Top = Math.Min(data.rc.Bottom - 1, monitor.Bottom - bar.Thickness);
             SHAppBarMessage(AppBarMessageSetPosition, ref data);
             bar.ApplyBounds(data.rc.ToRectangle());
         }
 
-        internal static bool IsPrimaryWorkAreaSafe(GuardSettings settings)
+        internal static bool IsWorkAreaSafe(Rectangle monitor, int strip)
         {
-            Rectangle monitor = Screen.PrimaryScreen.Bounds;
-            Rect workArea = new Rect();
-            if (!SystemParametersInfo(SystemParametersGetWorkArea, 0, ref workArea, 0))
-            {
-                return false;
-            }
-
-            return
-                workArea.Left >= monitor.Left + settings.Left &&
-                workArea.Top >= monitor.Top + settings.Top &&
-                workArea.Right <= monitor.Right &&
-                workArea.Bottom <= monitor.Bottom - settings.Bottom;
+            return Screen.FromRectangle(monitor).WorkingArea.Bottom <= monitor.Bottom - strip;
         }
 
-        private static AppBarData CreateAppBarData(EdgeBar bar, uint callbackMessage)
+        private static AppBarData CreateAppBarData(EdgeBar bar)
         {
             AppBarData data = new AppBarData();
             data.cbSize = (uint)Marshal.SizeOf(typeof(AppBarData));
             data.hWnd = bar.Handle;
-            data.uCallbackMessage = callbackMessage;
-            data.uEdge = (uint)bar.Edge;
+            data.uCallbackMessage = bar.CallbackMessage;
+            data.uEdge = AppBarEdgeBottom;
             return data;
+        }
+    }
+
+    // SafeScreen.exe --selftest: kontrola logiky, ktorá nepotrebuje Windows ani monitor.
+    // Výsledok ide do SafeScreen.log a do návratového kódu (0 = v poriadku).
+    internal static class SelfTest
+    {
+        private static int failures;
+
+        internal static int Run()
+        {
+            failures = 0;
+            CheckLayouts();
+            CheckMonitorMatching();
+            CheckShrink();
+            string summary = failures == 0
+                ? "Selftest: všetko v poriadku."
+                : "Selftest: počet chýb " + failures + ".";
+            Console.WriteLine(summary);
+            SafeScreenLog.Write(summary);
+            return failures == 0 ? 0 : 1;
+        }
+
+        private static void Check(bool condition, string what)
+        {
+            if (!condition)
+            {
+                failures++;
+                Console.WriteLine("CHYBA: " + what);
+                SafeScreenLog.Write("Selftest CHYBA: " + what);
+            }
+        }
+
+        private static void CheckLayouts()
+        {
+            Check(Marshal.SizeOf(typeof(DisplayConfig.PathInfo)) == 72, "veľkosť DISPLAYCONFIG_PATH_INFO");
+            Check(Marshal.SizeOf(typeof(DisplayConfig.ModeInfo)) == 64, "veľkosť DISPLAYCONFIG_MODE_INFO");
+            Check(
+                Marshal.SizeOf(typeof(DisplayConfig.TargetDeviceName)) == 420,
+                "veľkosť DISPLAYCONFIG_TARGET_DEVICE_NAME");
+        }
+
+        private static MonitorIdentity Monitor(string model, string port, int product, long serial)
+        {
+            MonitorIdentity monitor = new MonitorIdentity();
+            monitor.DevicePath = @"\\?\DISPLAY#" + model + "#5&abc&0&" + port + "#{e6f07b5f}";
+            monitor.Name = model;
+            monitor.EdidValid = true;
+            monitor.Manufacturer = model.StartsWith("AOC") ? 0xE305 : 0xAC10;
+            monitor.Product = product;
+            monitor.Serial = serial;
+            return monitor;
+        }
+
+        private static void CheckMonitorMatching()
+        {
+            MonitorIdentity saved = Monitor("AOC2401", "UID4352", 0x2401, 777);
+            MonitorIdentity dell = Monitor("DELA0C1", "UID4353", 0xA0C1, 5);
+            List<MonitorIdentity> connected = new List<MonitorIdentity>();
+
+            connected.Add(dell);
+            connected.Add(Monitor("AOC2401", "UID4352", 0x2401, 777));
+            Check(MonitorIdentity.FindMatch(saved, connected) == 1, "AOC na pôvodnom porte");
+
+            connected[1] = Monitor("AOC2401", "UID4358", 0x2401, 777);
+            Check(MonitorIdentity.FindMatch(saved, connected) == 1, "AOC na inom porte");
+
+            connected[1] = Monitor("BNQ7F5C", "UID4352", 0x7F5C, 9);
+            Check(MonitorIdentity.FindMatch(saved, connected) == -1, "iný monitor na porte AOC");
+
+            connected[1] = Monitor("AOC2401", "UID4352", 0x2401, 888);
+            Check(MonitorIdentity.FindMatch(saved, connected) == -1, "iný kus rovnakého modelu na porte AOC");
+
+            connected[1] = Monitor("AOC2401", "UID4352", 0x2401, 0);
+            Check(MonitorIdentity.FindMatch(saved, connected) == 1, "AOC bez prečítaného sériového čísla");
+
+            connected.RemoveAt(1);
+            Check(MonitorIdentity.FindMatch(saved, connected) == -1, "AOC odpojený");
+            Check(MonitorIdentity.FindMatch(null, connected) == -1, "nič nenastavené");
+
+            MonitorIdentity unnumbered = Monitor("AOC2401", "UID4352", 0x2401, 0);
+            connected.Add(Monitor("AOC2401", "UID4360", 0x2401, 0));
+            connected.Add(Monitor("AOC2401", "UID4352", 0x2401, 0));
+            Check(MonitorIdentity.FindMatch(unnumbered, connected) == 2, "dva rovnaké AOC: rozhoduje port");
+            connected[2] = Monitor("AOC2401", "UID4361", 0x2401, 0);
+            Check(MonitorIdentity.FindMatch(unnumbered, connected) == -1, "dva rovnaké AOC na cudzích portoch");
+
+            MonitorIdentity pathOnly = Monitor("AOC2401", "UID4352", 0x2401, 0);
+            pathOnly.EdidValid = false;
+            Check(MonitorIdentity.FindMatch(pathOnly, connected) == -1, "bez EDID: iná cesta");
+            connected[2] = Monitor("AOC2401", "UID4352", 0x2401, 0);
+            Check(MonitorIdentity.FindMatch(pathOnly, connected) == 2, "bez EDID: rovnaká cesta");
+        }
+
+        // Dell 2560x1440 na (0,0) a AOC 1920x1080 napravo od neho, oba s virtuálnymi režimami.
+        private static DisplayState CreateState(bool withDesktopImage)
+        {
+            DisplayState state = new DisplayState();
+            state.Paths = new DisplayConfig.PathInfo[2];
+            state.Modes = new DisplayConfig.ModeInfo[withDesktopImage ? 6 : 5];
+            int[] widths = new int[] { 2560, 1920 };
+            int[] heights = new int[] { 1440, 1080 };
+            int monitor;
+            for (monitor = 0; monitor < 2; monitor++)
+            {
+                int first = monitor * 3;
+                bool hasImage = monitor == 0 || withDesktopImage;
+                int source = first;
+                int target = first + 1;
+                int image = hasImage ? first + 2 : 0xFFFF;
+
+                state.Paths[monitor].flags =
+                    DisplayConfig.PathActive | DisplayConfig.PathSupportVirtualMode;
+                state.Paths[monitor].sourceInfo.adapterId.LowPart = 1;
+                state.Paths[monitor].sourceInfo.id = (uint)monitor;
+                state.Paths[monitor].sourceInfo.modeInfoIdx = ((uint)source << 16) | 0xFFFF;
+                state.Paths[monitor].targetInfo.adapterId.LowPart = 1;
+                state.Paths[monitor].targetInfo.id = (uint)(100 + monitor);
+                state.Paths[monitor].targetInfo.modeInfoIdx = ((uint)target << 16) | (uint)image;
+                state.Paths[monitor].targetInfo.rotation = 1;
+                state.Paths[monitor].targetInfo.scaling = 1;
+
+                state.Modes[source].infoType = DisplayConfig.ModeTypeSource;
+                state.Modes[source].id = (uint)monitor;
+                state.Modes[source].sourceWidth = (uint)widths[monitor];
+                state.Modes[source].sourceHeight = (uint)heights[monitor];
+                state.Modes[source].sourceX = monitor == 0 ? 0 : 2560;
+
+                state.Modes[target].infoType = DisplayConfig.ModeTypeTarget;
+                state.Modes[target].id = (uint)(100 + monitor);
+                state.Modes[target].targetActiveWidth = (uint)widths[monitor];
+                state.Modes[target].targetActiveHeight = (uint)heights[monitor];
+
+                if (hasImage)
+                {
+                    state.Modes[image].infoType = DisplayConfig.ModeTypeDesktopImage;
+                    state.Modes[image].id = (uint)(100 + monitor);
+                    state.Modes[image].pathSourceWidth = widths[monitor];
+                    state.Modes[image].pathSourceHeight = heights[monitor];
+                    state.Modes[image].imageRegion.Right = widths[monitor];
+                    state.Modes[image].imageRegion.Bottom = heights[monitor];
+                    state.Modes[image].imageClip = state.Modes[image].imageRegion;
+                }
+
+                state.Monitors.Add(new MonitorIdentity());
+            }
+
+            return state;
+        }
+
+        private static void CheckShrink()
+        {
+            int variant;
+            for (variant = 0; variant < 2; variant++)
+            {
+                string label = variant == 0 ? " (s desktop image)" : " (bez desktop image)";
+                DisplayState state = CreateState(variant == 0);
+                DisplayState original = CreateState(variant == 0);
+                Check(!DisplayConfig.IsShrunk(state, 1, 110), "pred zmenou nie je zmenšené" + label);
+                Check(!DisplayConfig.AnyLooksShrunk(state), "pred zmenou nič nevyzerá zmenšené" + label);
+                Check(
+                    DisplayConfig.Bounds(state, 1) == new Rectangle(2560, 0, 1920, 1080),
+                    "obdĺžnik AOC" + label);
+
+                Check(
+                    DisplayConfig.Shrink(ref state.Paths, ref state.Modes, 1, 110) == null,
+                    "zmenšenie prijaté" + label);
+                Check(state.Modes.Length == 6, "počet režimov" + label);
+                Check(DisplayConfig.IsShrunk(state, 1, 110), "po zmene je zmenšené o 110" + label);
+                Check(!DisplayConfig.IsShrunk(state, 1, 120), "iná výška pásu sa nezhoduje" + label);
+                Check(
+                    DisplayConfig.Bounds(state, 1) == new Rectangle(2560, 0, 1920, 970),
+                    "plocha 1920x970 s nezmeneným horným okrajom" + label);
+                Check(
+                    DisplayConfig.SignalSize(state, 1) == new Size(1920, 1080),
+                    "signál monitora nezmenený" + label);
+                DisplayConfig.ModeInfo image = state.Modes[5];
+                Check(
+                    image.infoType == DisplayConfig.ModeTypeDesktopImage && image.id == 101 &&
+                    image.pathSourceHeight == 1080 && image.imageRegion.Top == 0 &&
+                    image.imageRegion.Bottom == 970 && image.imageClip.Bottom == 970,
+                    "desktop image hore, pás dole" + label);
+
+                // Druhý monitor sa nesmie zmeniť ani o bit.
+                Check(!DisplayConfig.LooksShrunk(state, 0), "Dell nevyzerá zmenšený" + label);
+                Check(
+                    DisplayConfig.Bounds(state, 0) == DisplayConfig.Bounds(original, 0) &&
+                    DisplayConfig.SignalSize(state, 0) == DisplayConfig.SignalSize(original, 0) &&
+                    state.Paths[0].targetInfo.modeInfoIdx == original.Paths[0].targetInfo.modeInfoIdx &&
+                    state.Paths[0].sourceInfo.modeInfoIdx == original.Paths[0].sourceInfo.modeInfoIdx &&
+                    state.Modes[2].imageRegion.Bottom == 1440,
+                    "Dell nedotknutý" + label);
+            }
+
+            DisplayState rejected = CreateState(true);
+            Check(
+                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 700) != null,
+                "príliš vysoký pás odmietnutý");
+            Check(
+                DisplayConfig.Bounds(rejected, 1).Height == 1080,
+                "po odmietnutí zostáva konfigurácia nezmenená");
+
+            rejected.Paths[1].flags = DisplayConfig.PathActive;
+            rejected.Paths[1].sourceInfo.modeInfoIdx = 3;
+            rejected.Paths[1].targetInfo.modeInfoIdx = 4;
+            Check(
+                DisplayConfig.Shrink(ref rejected.Paths, ref rejected.Modes, 1, 110) != null,
+                "výstup bez virtuálnych režimov odmietnutý");
+            Check(
+                DisplayConfig.Bounds(rejected, 1).Height == 1080,
+                "bez virtuálnych režimov zostáva obraz nezmenený");
+
+            DisplayState cloned = CreateState(true);
+            cloned.Paths[1].sourceInfo.id = cloned.Paths[0].sourceInfo.id;
+            Check(
+                DisplayConfig.Shrink(ref cloned.Paths, ref cloned.Modes, 1, 110) != null,
+                "duplikovaný monitor odmietnutý");
+
+            DisplayState rotated = CreateState(true);
+            rotated.Paths[1].targetInfo.rotation = 2;
+            Check(
+                DisplayConfig.Shrink(ref rotated.Paths, ref rotated.Modes, 1, 110) != null,
+                "otočený monitor odmietnutý");
         }
     }
 
@@ -2652,7 +2104,7 @@ namespace Awake.SafeScreen
             }
             catch
             {
-                // A screen guard must never fail because its diagnostic log is unavailable.
+                // Ochrana obrazovky nesmie zlyhať len preto, že sa nedá zapísať diagnostický log.
             }
         }
     }

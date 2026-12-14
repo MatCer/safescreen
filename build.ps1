@@ -13,13 +13,13 @@ if (-not (Test-Path -LiteralPath $compiler)) {
     /target:winexe `
     /optimize+ `
     /platform:anycpu `
+    /codepage:65001 `
     /reference:System.dll `
     /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll `
     "/win32manifest:$projectRoot\app.manifest" `
     "/win32icon:$projectRoot\SafeScreen.ico" `
     "/resource:$projectRoot\SafeScreen.ico,Awake.SafeScreen.SafeScreen.ico" `
-    "/resource:$projectRoot\SafeScreenLogo.png,Awake.SafeScreen.SafeScreenLogo.png" `
     "/out:$output" `
     "$projectRoot\SafeScreen.cs"
 

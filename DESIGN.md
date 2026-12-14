@@ -7,14 +7,9 @@ semantic roles:
 - cyan marks the usable area and the currently editable edge;
 - scarlet hatching marks excluded pixels only.
 
-The full-screen picker is the primary interface. Its controls stay in the
-usable upper-right area, while large handles and keyboard alternatives make
-the boundaries easy to adjust. Decorative elements never replace state labels.
-
-The direction is grounded in native desktop utility conventions: high contrast,
-visible keyboard focus, direct manipulation, large targets, and semantic color.
-The interface intentionally avoids decorative gradients, card-heavy layouts,
-and visual effects without a control meaning.
+Since 2.0 the application itself uses plain system dialogs: a setup dialog with
+a monitor list and a strip height, and a trial confirmation placed at the top of
+the tested monitor. The colour roles above apply to the product page only.
 
 ## Public product page
 
